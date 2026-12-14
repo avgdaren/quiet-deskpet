@@ -3,7 +3,7 @@
   "CanvasHeight": 640,
   "CutoutFile": "wing_cutout.png",
   "SkipFrames": [
-    "eclipse",
+    "moonlight",
     "peek_left",
     "peek_right"
   ],

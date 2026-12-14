@@ -25,7 +25,7 @@ from PIL import Image, ImageDraw
 KNOWN_FRAMES = [
     "idle", "blink", "smile", "smile_warm", "curious", "listening",
     "wave", "drag", "landing", "hair_tuck",
-    "poke", "pray", "bread", "feast", "sing", "tea", "eclipse",
+    "poke", "pray", "bread", "feast", "sing", "tea", "moonlight", "eclipse",
     "companion", "sip", "reading", "reading_unveiled", "sleepy", "doze", "waking",
     "peek_left", "peek_right"
 ]

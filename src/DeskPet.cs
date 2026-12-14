@@ -190,11 +190,11 @@ namespace QuietDeskPet
         };
         private static readonly string[] TapPool = new[]
         {
-            "smile", "curious", "bread", "poke", "feast", "sing", "pray", "tea", "eclipse"
+            "smile", "curious", "bread", "poke", "feast", "sing", "pray", "tea", "moonlight"
         };
         private static readonly string[] PinnableStates = new[]
         {
-            "companion", "reading", "eclipse", "bread", "feast", "tea", "sing", "pray", "poke", "doze"
+            "companion", "reading", "moonlight", "bread", "feast", "tea", "sing", "pray", "poke", "doze"
         };
 
         public PetTimeline(long nowMs, Func<string, bool> hasFrame)
@@ -216,6 +216,7 @@ namespace QuietDeskPet
             Register("feast", "炫甜点", 2800, 240000, 243000, false);
             Register("sing", "哼歌", 2400, 300000, 302600, false);
             Register("tea", "捧茶", 2600, 360000, 362800, false);
+            Register("moonlight", "月神光翼", 3000, 0, 0, false);
             Register("eclipse", "月全食", 2600, 0, 0, false);
             Register("companion", "小憩", 0, 480000, 780000, false);
             Register("sip", "互动", 1500, 570000, 571500, false);
@@ -448,7 +449,7 @@ namespace QuietDeskPet
             if (kind == "show" && !string.IsNullOrEmpty(value) && Specs.ContainsKey(value) && Has(value))
             {
                 if (value.StartsWith("peek_")) Edge = value.Substring(5);
-                else if (value == "companion" || value == "reading" || value == "doze" || value == "eclipse") Pin = value;
+                else if (value == "companion" || value == "reading" || value == "doze" || value == "moonlight" || value == "eclipse") Pin = value;
                 else if (value == "sip") { if (Has("companion")) Pin = "companion"; PlayIfAvailable(new[] { "sip" }, nowMs); }
                 else if (value == "sleepy") { if (Has("doze")) Pin = "doze"; PlayIfAvailable(new[] { "sleepy" }, nowMs); }
                 else if (value != "idle") PlayIfAvailable(new[] { value }, nowMs);
@@ -479,13 +480,25 @@ namespace QuietDeskPet
                         PlayIfAvailable(new[] { Has("smile_warm") ? "smile_warm" : "smile" }, nowMs);
                     }
                 }
-                else if (last == "reading" && Has("listening"))
+                else if (last == "reading")
                 {
-                    PlayIfAvailable(new[] { "listening" }, nowMs);
+                    // Stay hugging the plushie/book on single click so user can hear her dedicated lines (double-click to switch)!
+                    if (nowMs - _lastTapMs < 380 && Has("moonlight"))
+                    {
+                        PlayIfAvailable(new[] { "moonlight" }, nowMs);
+                    }
+                    else if (Has("listening"))
+                    {
+                        PlayIfAvailable(new[] { "listening" }, nowMs);
+                    }
+                    else
+                    {
+                        Pin = "reading";
+                    }
                 }
-                else if (nowMs - _lastTapMs < 380 && (Has("eclipse") || Has("smile_warm") || Has("smile")))
+                else if (nowMs - _lastTapMs < 380 && (Has("moonlight") || Has("eclipse") || Has("smile_warm") || Has("smile")))
                 {
-                    string special = Has("eclipse") ? "eclipse" : (Has("smile_warm") ? "smile_warm" : "smile");
+                    string special = Has("moonlight") ? "moonlight" : (Has("eclipse") ? "eclipse" : (Has("smile_warm") ? "smile_warm" : "smile"));
                     PlayIfAvailable(new[] { special }, nowMs);
                 }
                 else
@@ -592,7 +605,7 @@ namespace QuietDeskPet
         {
             "idle", "blink", "smile", "drag", "landing", "wave",
             "curious", "smile_warm", "listening",
-            "poke", "pray", "bread", "feast", "sing", "tea", "eclipse",
+            "poke", "pray", "bread", "feast", "sing", "tea", "moonlight", "eclipse",
             "hair_tuck", "companion", "sip", "reading", "reading_unveiled", "sleepy", "doze", "waking",
             "peek_left", "peek_right"
         };
@@ -614,10 +627,10 @@ namespace QuietDeskPet
         private Canvas _wingCanvas;
         private bool _usingWingRigOnScreen;
         private long _wingBurstStartMs = -999999;
-        private double _wingBurstDurationMs = 700.0;
+        private double _wingBurstDurationMs = 560.0;
         private double _wingBurstAmp = 0.0;
-        private long _nextAutoWingFlutterMs = 4500;
         private long _lastHandledSpontaneousMs = -1;
+        private int _lastReadingLineIndex = -1;
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private PetTimeline _timeline;
@@ -1361,7 +1374,6 @@ namespace QuietDeskPet
             }
 
             _wingRig = rig;
-            _nextAutoWingFlutterMs = NowMs() + 4000 + _rng.Next(0, 4500);
         }
 
         private bool ShouldUseWingRig(string visualKey, bool isPeekState)
@@ -1392,65 +1404,31 @@ namespace QuietDeskPet
             }
 
             long now = NowMs();
-            double t = now / 1000.0;
-
-            // Occasional spontaneous angelic feather-ruffle while sitting quietly!
-            if (!_isDragging && now >= _nextAutoWingFlutterMs && _renderedState != "doze")
-            {
-                if (now - _wingBurstStartMs > _wingBurstDurationMs + 1200)
-                {
-                    TriggerWingBurst(7.8, 760.0);
-                }
-                _nextAutoWingFlutterMs = now + 7200 + _rng.Next(0, 6200);
-            }
-
-            double burst = 0.0;
             double burstElapsed = now - _wingBurstStartMs;
-            if (burstElapsed >= 0 && burstElapsed < _wingBurstDurationMs && _wingBurstDurationMs > 1.0)
+
+            // Calm and still at rest; elastic feather shiver/flutter when clicked or interacted!
+            if (burstElapsed < 0 || burstElapsed >= _wingBurstDurationMs || _wingBurstDurationMs <= 1.0)
             {
-                double u = burstElapsed / _wingBurstDurationMs;
-                // Smooth damped double-flap (up -> light dip -> smaller up -> rest)
-                burst = _wingBurstAmp * Math.Exp(-2.6 * u) * Math.Sin(u * Math.PI * 3.5);
+                for (int i = 0; i < _activeWings.Count; i++)
+                {
+                    if (Math.Abs(_activeWings[i].Rotate.Angle) > 0.01)
+                    {
+                        _activeWings[i].Rotate.Angle = 0.0;
+                    }
+                }
+                return;
             }
 
+            double u = burstElapsed / _wingBurstDurationMs;
+            double env = Math.Exp(-3.8 * u);
             for (int i = 0; i < _activeWings.Count; i++)
             {
                 var aw = _activeWings[i];
-                double ph = aw.Spec.Phase;
-                double baseLift;
-
-                if (_isDragging)
-                {
-                    // Cute startled rapid mid-air flutter while held up!
-                    baseLift = 2.8 + 6.8 * Math.Sin(t * Math.PI * 5.2 + ph);
-                }
-                else if (_renderedState == "sing" || _isMusicPlaying)
-                {
-                    // Graceful lyrical swaying flap to the lullaby!
-                    baseLift = 1.6 + 5.2 * Math.Sin(t * Math.PI * 1.32 + ph) + 1.2 * Math.Sin(t * Math.PI * 2.64 + ph);
-                }
-                else if (_renderedState == "bread" || _renderedState == "feast")
-                {
-                    // Happy rhythmic snacking wiggle!
-                    baseLift = 2.2 + 4.4 * Math.Sin(t * Math.PI * 1.85 + ph);
-                }
-                else if (_renderedState == "doze")
-                {
-                    // Sleepy gentle droop
-                    baseLift = -3.0 + 1.1 * Math.Sin(t * Math.PI * 0.42 + ph);
-                }
-                else
-                {
-                    // Serene angelic breathing float
-                    baseLift = 0.8 + 3.4 * Math.Sin(t * Math.PI * 0.58 + ph);
-                }
-
-                double liftDeg = baseLift + burst;
-                if (liftDeg > 11.2) liftDeg = 11.2;
-                if (liftDeg < -8.2) liftDeg = -8.2;
-
-                // Left wing (Side=-1): +WPF angle rotates clockwise = lifts UP; Right wing (Side=+1): -WPF angle lifts UP
-                aw.Rotate.Angle = -aw.Spec.Side * liftDeg * aw.Spec.Amp;
+                // Crisp tactile feather shiver/quiver with slight ripple across upper/mid/lower wings
+                double shiver = _wingBurstAmp * env * Math.Sin(u * Math.PI * 6.5 + aw.Spec.Phase * 0.75);
+                if (shiver > 11.0) shiver = 11.0;
+                if (shiver < -9.5) shiver = -9.5;
+                aw.Rotate.Angle = -aw.Spec.Side * shiver * aw.Spec.Amp;
             }
         }
 
@@ -1639,18 +1617,6 @@ namespace QuietDeskPet
             _currentMask = mask;
 
             if (bmp != null) _spriteImage.Source = bmp;
-
-            if (useWings && !isBlink && !enteringPeek)
-            {
-                if (active == "bread" || active == "feast" || active == "wave" || active == "smile" || active == "curious")
-                {
-                    TriggerWingBurst(9.5, 760.0);
-                }
-                else if (active == "reading" || active == "pray" || active == "tea")
-                {
-                    TriggerWingBurst(6.5, 680.0);
-                }
-            }
 
             // Gentle optional whisper when she spontaneously pulls out Dalieba or tea while idling!
             if (_timeline.LastSpontaneousStartMs > 0 &&
@@ -2104,13 +2070,15 @@ namespace QuietDeskPet
                     StopMusic();
                     if (stateKey == "idle") _timeline.HandleEvent("show", NowMs(), "idle");
                     else _timeline.HandleEvent("pin", NowMs(), stateKey);
-                    HideQuietBubbleImmediate();
                     RenderIfChanged();
+                    if (stateKey == "reading") ShowReadingLine();
+                    else if (stateKey == "moonlight") ShowActivityBubbleIfAny("moonlight");
+                    else HideQuietBubbleImmediate();
                 }));
                 pinMenu.DropDownItems.Add(sub);
             };
             addPin("静坐（恢复自动陪伴）", "idle");
-            foreach (var pKey in new[] { "companion", "reading", "eclipse", "bread", "feast", "poke", "tea", "sing", "pray", "doze" })
+            foreach (var pKey in new[] { "companion", "reading", "moonlight", "bread", "feast", "poke", "tea", "sing", "pray", "doze" })
             {
                 if (HasFrame(pKey)) addPin("固定" + _timeline.Specs[pKey].Label, pKey);
             }
@@ -2174,6 +2142,8 @@ namespace QuietDeskPet
                     if (frameKey.StartsWith("peek_")) SavePreDockIfSitting();
                     _timeline.HandleEvent("show", NowMs(), frameKey);
                     RenderIfChanged();
+                    if (frameKey == "reading" || frameKey == "reading_unveiled") ShowReadingLine();
+                    else if (frameKey == "moonlight") ShowActivityBubbleIfAny("moonlight");
                 }));
                 previewMenu.DropDownItems.Add(sub);
             }
@@ -2191,6 +2161,7 @@ namespace QuietDeskPet
                     StopMusic();
                     _timeline.HandleEvent("pin", NowMs(), "reading");
                     RenderIfChanged();
+                    ShowReadingLine();
                 }));
                 eyeStyleMenu.DropDownItems.Add(subVeiled);
 
@@ -2203,6 +2174,7 @@ namespace QuietDeskPet
                     StopMusic();
                     _timeline.HandleEvent("pin", NowMs(), "reading");
                     RenderIfChanged();
+                    ShowReadingLine();
                 }));
                 eyeStyleMenu.DropDownItems.Add(subUnveiled);
                 menu.Items.Add(eyeStyleMenu);
@@ -2251,7 +2223,7 @@ namespace QuietDeskPet
 
             if (_activeWings.Count > 0)
             {
-                var itemWings = new WinForms.ToolStripMenuItem("翅膀动态效果")
+                var itemWings = new WinForms.ToolStripMenuItem("点击翅膀抖动效果")
                 {
                     Checked = _state.WingAnimation,
                     Enabled = !_state.ReducedMotion
@@ -2262,7 +2234,7 @@ namespace QuietDeskPet
                     SaveUserState();
                     _renderedState = "";
                     RenderIfChanged();
-                    if (_state.WingAnimation && !_state.ReducedMotion) TriggerWingBurst(10.0, 760.0);
+                    if (_state.WingAnimation && !_state.ReducedMotion) TriggerWingBurst(10.5, 560.0);
                 }));
                 menu.Items.Add(itemWings);
             }
@@ -2588,6 +2560,7 @@ namespace QuietDeskPet
                 HideQuietBubbleImmediate();
                 _timeline.HandleEvent("drag", NowMs(), null);
                 _timeline.Edge = null;
+                TriggerWingBurst(8.0, 420.0);
                 RenderIfChanged();
             }
 
@@ -2642,6 +2615,7 @@ namespace QuietDeskPet
                     StopMusic();
                     _timeline.Reset(NowMs());
                     _timeline.PlayIfAvailable(new[] { "smile" }, NowMs());
+                    TriggerWingBurst(10.5, 560.0);
                     RenderIfChanged();
                     ShowQuietBubble("♪ 歌声先停在这里啦。");
                     e.Handled = true;
@@ -2650,7 +2624,7 @@ namespace QuietDeskPet
 
                 string beforeTap = _timeline.Active(NowMs());
                 string afterTap = _timeline.HandleEvent("tap", NowMs(), null);
-                TriggerWingBurst(10.2, 740.0);
+                TriggerWingBurst(10.5, 560.0);
                 if (afterTap == "sing" && _state.MusicEnabled && HasSingAudio())
                 {
                     StartSingWithMusic(true);
@@ -2670,6 +2644,18 @@ namespace QuietDeskPet
                     string wakeLine = (_activePack != null && !string.IsNullOrWhiteSpace(_activePack.WakeLine))
                         ? _activePack.WakeLine : "嗯，我在。";
                     ShowQuietBubble(wakeLine);
+                }
+                else if (afterTap == "reading")
+                {
+                    ShowReadingLine();
+                }
+                else if (afterTap == "moonlight")
+                {
+                    ShowActivityBubbleIfAny("moonlight");
+                }
+                else if (afterTap == "bread")
+                {
+                    ShowActivityBubbleIfAny("idle_bread");
                 }
                 else if (afterTap != "sip")
                 {
@@ -3418,6 +3404,33 @@ namespace QuietDeskPet
             {
                 ShowQuietBubble(line);
             }
+        }
+
+        private void ShowReadingLine()
+        {
+            if (_activePack != null && _activePack.ActivityLines != null)
+            {
+                string[] lines;
+                if (_activePack.ActivityLines.TryGetValue("reading", out lines) && lines != null && lines.Length > 0)
+                {
+                    int idx = _lastReadingLineIndex;
+                    if (lines.Length == 1) idx = 0;
+                    else
+                    {
+                        idx = (_lastReadingLineIndex + 1) % lines.Length;
+                    }
+                    _lastReadingLineIndex = idx;
+                    ShowQuietBubble(lines[idx]);
+                    return;
+                }
+            }
+            ShowQuietBubble(null);
+        }
+
+        private void ShowActivityBubbleIfAny(string key)
+        {
+            string line = PickActivityLine(key);
+            ShowQuietBubble(string.IsNullOrEmpty(line) ? null : line);
         }
 
         private string PickActivityLine(string key)
