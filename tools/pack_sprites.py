@@ -26,7 +26,7 @@ KNOWN_FRAMES = [
     "idle", "blink", "smile", "smile_warm", "curious", "listening",
     "wave", "drag", "landing", "hair_tuck",
     "poke", "pray", "feast", "sing", "tea", "eclipse",
-    "companion", "sip", "reading", "sleepy", "doze", "waking",
+    "companion", "sip", "reading", "reading_unveiled", "sleepy", "doze", "waking",
     "peek_left", "peek_right"
 ]
 

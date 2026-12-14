@@ -59,7 +59,7 @@ def main():
     ap = argparse.ArgumentParser(description="Build Single-File Standalone Quiet DeskPet EXE")
     ap.add_argument("--id", required=True, help="Character ID under characters/")
     ap.add_argument("--exe-name", default="哥伦比娅桌宠.exe", help="Output standalone EXE filename")
-    ap.add_argument("--zip-name", default="哥伦比娅桌宠-v1.0-Win单文件版.zip", help="Output ZIP filename")
+    ap.add_argument("--zip-name", default="哥伦比娅桌宠-v1.1-Win单文件版.zip", help="Output ZIP filename")
     ap.add_argument("--root", default=r"e:\google\quiet-deskpet", help="Quiet DeskPet repo root")
     ap.add_argument("--audio-kbps", type=int, default=128, help="Target MP3 bitrate in kbps (0 to copy original)")
     args = ap.parse_args()
@@ -237,24 +237,26 @@ def main():
 
     # 7) Write concise friendly usage card next to EXE
     guide = """==========================================
-  哥伦比娅 · 桌面陪伴桌宠（单文件版）
+  哥伦比娅 · 桌面陪伴桌宠（v1.1 单文件版）
 ==========================================
 
 【一秒启动】
   直接双击「哥伦比娅桌宠.exe」即可运行，无需安装，零依赖，也不会在桌面乱建配置文件夹！
   ※ 首次运行如 Windows 弹出蓝色安全提示，点「更多信息 → 仍要运行」即可。
 
-【玩法说明】
+【v1.1 新特性与玩法】
   1. 左键单击她：顺次轮换 7 种互动动作（轻笑 / 好奇 / 茶歇炫曲奇 / 月下哼歌 /
-     合十祈祷 / 茶歇红茶 / 绯红月全食）并弹出官方中文轻语气泡。
+     合十祈祷 / 茶歇红茶 / 绯红月全食）并弹出官方中文轻语气泡；动作间带柔和过渡与微弹衔接。
   2. 听她唱歌：点到「月下哼歌」或右键「♪ 唱一首歌《新月的摇篮曲》」就会边哼边唱；
      再点她一下或右键可随时暂停；右键「歌声设置」可调音量（默认 45% 柔和音量）和单曲循环。
   3. 快速双击她：直接触发「绯红月全食」彩蛋。
-  4. 按住拖动：支持多显示器跨屏自由移动（唱歌时拖动不打断歌声）；拖近任务栏上沿自动坐稳；
-     拖到屏幕最左/最右外侧边缘松手会自动收起成「贴边半探头」（点一下恢复）。
-  5. 闲置陪伴：静置一段时间后，自动切换为「抱努昂诺塔 → 抱木偶玩偶（睁眼）→ 打盹」。
-  6. 右键菜单 / 托盘小图标：固定任意姿势、动作试看、调大小（144~288px）、调透明度、退出。
-  7. 一键收起/找回：全局快捷键 Ctrl + Alt + H，或单击右下角托盘哥伦比娅小图标。
+  4. 抱木偶玩偶双睁眼样式：右键「抱木偶睁眼样式」可一键切换「戴眼罩睁眼」或「摘眼罩偷偷睁眼」！
+  5. 贴边半探头（已优化触发）：按住拖向屏幕最左/最右外侧边缘，看到「松手收至左侧/右侧探头」
+     气泡提示时松手即自动贴边探头（轻点探头恢复原位）；支持多屏跨屏拖拽，拖近任务栏自动坐稳。
+  6. 纯本地活动感知（不联网、不截屏）：自动识别你在玩游戏 / 看视频 / 写文档写代码 / 听歌 / 深夜未睡，
+     悄悄切动作陪你（全屏游戏/视频自动半透明回避不挡视野）；右键「活动感知（纯本地）」可查看或随时关闭。
+  7. 闲置陪伴 & 微眨眼：静坐时自带轻缓呼吸感与随机微颤睫毛，闲置自动切「抱努昂诺塔 → 抱木偶玩偶 → 打盹」。
+  8. 一键收起/找回：全局快捷键 Ctrl + Alt + H，或单击右下角托盘哥伦比娅小图标。
 
 【免责声明】
   非盈利同人测试演示，角色与配乐版权归米哈游 / HoYoverse / HOYO-MiX 所有。

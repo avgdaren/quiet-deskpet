@@ -48,6 +48,7 @@ namespace QuietDeskPet
         public string ActionUrl = "";
         public string SingAudioFile = "";
         public string SingAudioTitle = "";
+        public Dictionary<string, string[]> ActivityLines = null;
 
         [ScriptIgnore]
         public string PackDir;
@@ -87,6 +88,9 @@ namespace QuietDeskPet
         public bool ReducedMotion = false;
         public bool ShowClickBubble = true;
         public bool DragTilt = true;
+        public bool UnveiledOpenEyes = false;
+        public bool ActivityAware = true;
+        public bool FullscreenAutoDim = true;
         public bool MusicEnabled = true;
         public bool MusicLoop = false;
         public double MusicVolume = 0.45;
@@ -160,7 +164,7 @@ namespace QuietDeskPet
         {
             _hasFrame = hasFrame;
             Register("idle", "静坐", 0, 0, 0, false);
-            Register("blink", "眨眼", 110, 0, 0, false);
+            Register("blink", "眨眼微动", 180, 0, 0, false);
             Register("smile", "轻笑", 950, 0, 0, false);
             Register("drag", "拎起", 0, 0, 0, false);
             Register("landing", "落座", 340, 0, 0, false);
@@ -178,6 +182,7 @@ namespace QuietDeskPet
             Register("companion", "小憩", 0, 480000, 780000, false);
             Register("sip", "互动", 1500, 570000, 571500, false);
             Register("reading", "读书", 0, 780000, 1198000, false);
+            Register("reading_unveiled", "摘眼罩睁眼", 0, 0, 0, false);
             Register("sleepy", "犯困", 2000, 1198000, 1200000, false);
             Register("doze", "打盹", 0, 1200000, 0, false);
             Register("waking", "揉眼", 760, 0, 0, false);
@@ -432,8 +437,29 @@ namespace QuietDeskPet
             public int Y;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
@@ -462,7 +488,8 @@ namespace QuietDeskPet
         private const double BubbleHeadroom = 74.0;
         private const double MinWindowWidth = 240.0;
         private const double DragThreshold = 5.0;
-        private const double DockEdgeThreshold = 8.0;
+        private const double DockEdgeThreshold = 32.0;
+        private const int CursorEdgePhysicalThreshold = 24;
         private const double TaskbarSnapThreshold = 24.0;
         private const byte AlphaHitThreshold = 40;
 
@@ -472,7 +499,7 @@ namespace QuietDeskPet
             "idle", "blink", "smile", "drag", "landing", "wave",
             "curious", "smile_warm", "listening",
             "poke", "pray", "feast", "sing", "tea", "eclipse",
-            "hair_tuck", "companion", "sip", "reading", "sleepy", "doze", "waking",
+            "hair_tuck", "companion", "sip", "reading", "reading_unveiled", "sleepy", "doze", "waking",
             "peek_left", "peek_right"
         };
 
@@ -497,8 +524,26 @@ namespace QuietDeskPet
         private Grid _rootGrid;
         private Border _bubbleBorder;
         private TextBlock _bubbleText;
+        private Grid _spriteContainer;
+        private System.Windows.Controls.Image _spritePrevImage;
         private System.Windows.Controls.Image _spriteImage;
         private RotateTransform _spriteTilt;
+        private ScaleTransform _spriteScale;
+        private TranslateTransform _spriteTranslate;
+        private long _transitionEndMs;
+        private WinForms.Screen _dockTargetScreen;
+        private string _dragDockHintSide;
+
+        private DispatcherTimer _activityTimer;
+        private string _lastDetectedCategory = "other";
+        private string _pendingCategory = "other";
+        private int _pendingCategoryTicks;
+        private long _lastActivityReactMs = -999999;
+        private long _workContinuousStartMs = -1;
+        private bool _workBreakReminded;
+        private long _lastLateNightReactMs = -999999;
+        private bool _isFullscreenDimmed;
+        private string _currentActivityLabel = "桌面静坐";
 
         private double _spriteWidth;
         private double _spriteHeight;
@@ -1062,17 +1107,37 @@ namespace QuietDeskPet
             _bubbleBorder.Child = _bubbleText;
             _rootGrid.Children.Add(_bubbleBorder);
 
+            _spriteScale = new ScaleTransform(1.0, 1.0);
             _spriteTilt = new RotateTransform(0);
-            _spriteImage = new System.Windows.Controls.Image
+            _spriteTranslate = new TranslateTransform(0, 0);
+            var tg = new TransformGroup();
+            tg.Children.Add(_spriteScale);
+            tg.Children.Add(_spriteTilt);
+            tg.Children.Add(_spriteTranslate);
+
+            _spriteContainer = new Grid
             {
-                Stretch = Stretch.Uniform,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, BubbleHeadroom, 0, 0),
-                Cursor = Cursors.Hand,
+                RenderTransformOrigin = new System.Windows.Point(0.5, 0.74),
+                RenderTransform = tg
+            };
+
+            _spritePrevImage = new System.Windows.Controls.Image
+            {
+                Stretch = Stretch.Uniform,
+                IsHitTestVisible = false,
                 SnapsToDevicePixels = true,
-                RenderTransformOrigin = new System.Windows.Point(0.5, 0.28),
-                RenderTransform = _spriteTilt
+                Opacity = 0.0
+            };
+            RenderOptions.SetBitmapScalingMode(_spritePrevImage, BitmapScalingMode.HighQuality);
+
+            _spriteImage = new System.Windows.Controls.Image
+            {
+                Stretch = Stretch.Uniform,
+                Cursor = Cursors.Hand,
+                SnapsToDevicePixels = true
             };
             RenderOptions.SetBitmapScalingMode(_spriteImage, BitmapScalingMode.HighQuality);
 
@@ -1082,14 +1147,20 @@ namespace QuietDeskPet
             _spriteImage.MouseRightButtonUp += OnSpriteMouseRightButtonUp;
             _spriteImage.LostMouseCapture += OnSpriteLostMouseCapture;
 
-            _rootGrid.Children.Add(_spriteImage);
+            _spriteContainer.Children.Add(_spritePrevImage);
+            _spriteContainer.Children.Add(_spriteImage);
+            _rootGrid.Children.Add(_spriteContainer);
             Content = _rootGrid;
         }
 
         private void SetupTimers()
         {
             _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
-            _tickTimer.Tick += (s, e) => RenderIfChanged();
+            _tickTimer.Tick += (s, e) =>
+            {
+                RenderIfChanged();
+                UpdateIdleBreath();
+            };
             _tickTimer.Start();
 
             _bubbleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3600) };
@@ -1098,6 +1169,40 @@ namespace QuietDeskPet
                 _bubbleTimer.Stop();
                 FadeBubble(0.0, 260);
             };
+
+            _activityTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3000) };
+            _activityTimer.Tick += (s, e) => PollForegroundActivity();
+            _activityTimer.Start();
+        }
+
+        private void UpdateIdleBreath()
+        {
+            if (_state.HiddenToTray || !IsVisible || _isDragging || _isCurrentlyPeeking || _state.ReducedMotion)
+            {
+                if (NowMs() >= _transitionEndMs)
+                {
+                    _spriteScale.ScaleX = 1.0;
+                    _spriteScale.ScaleY = 1.0;
+                    _spriteTranslate.Y = 0.0;
+                }
+                return;
+            }
+            long now = NowMs();
+            if (now < _transitionEndMs) return;
+            double phase = (now % 4400) / 4400.0 * Math.PI * 2.0;
+            double wave = Math.Sin(phase);
+            _spriteScale.ScaleX = 1.0 - 0.004 * wave;
+            _spriteScale.ScaleY = 1.0 + 0.008 * wave;
+            _spriteTranslate.Y = -0.8 * wave;
+        }
+
+        private string ResolveVisualFrameKey(string active)
+        {
+            if (active == "reading" && _state.UnveiledOpenEyes && HasFrame("reading_unveiled"))
+            {
+                return "reading_unveiled";
+            }
+            return active;
         }
 
         private void RenderIfChanged()
@@ -1105,24 +1210,70 @@ namespace QuietDeskPet
             if (_state.HiddenToTray || !IsVisible) return;
 
             string active = _timeline.Active(NowMs());
-            if (active == _renderedState) return;
+            string visualKey = ResolveVisualFrameKey(active);
+            if (visualKey == _renderedState) return;
 
             string prev = _renderedState;
-            _renderedState = active;
+            BitmapSource prevBmp = _spriteImage.Source as BitmapSource;
+            _renderedState = visualKey;
 
             BitmapSource bmp;
-            if (!_sprites.TryGetValue(active, out bmp)) _sprites.TryGetValue("idle", out bmp);
-            if (bmp != null) _spriteImage.Source = bmp;
+            if (!_sprites.TryGetValue(visualKey, out bmp)) _sprites.TryGetValue("idle", out bmp);
 
             AlphaMask mask;
-            if (!_masks.TryGetValue(active, out mask)) _masks.TryGetValue("idle", out mask);
+            if (!_masks.TryGetValue(visualKey, out mask)) _masks.TryGetValue("idle", out mask);
             _currentMask = mask;
 
             bool enteringPeek = (active == "peek_left" || active == "peek_right");
             bool leavingPeek = (prev == "peek_left" || prev == "peek_right");
+            bool isBlink = (active == "blink" || prev == "blink");
+
+            if (bmp != null) _spriteImage.Source = bmp;
+
             if (enteringPeek || leavingPeek)
             {
+                _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, null);
+                _spritePrevImage.Opacity = 0.0;
+                _spriteImage.BeginAnimation(UIElement.OpacityProperty, null);
+                _spriteImage.Opacity = 1.0;
                 ApplyViewportForState(active, true);
+            }
+            else if (!_state.ReducedMotion && !_isDragging && prevBmp != null && bmp != null && !isBlink && !string.IsNullOrEmpty(prev))
+            {
+                // Smooth 135ms cross-fade + gentle squash-and-stretch settle anchored at seat!
+                _spritePrevImage.Source = prevBmp;
+                _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.88, 0.0, TimeSpan.FromMilliseconds(135))
+                {
+                    EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+                });
+                _spriteImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.32, 1.0, TimeSpan.FromMilliseconds(135))
+                {
+                    EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+                });
+
+                _transitionEndMs = NowMs() + 185;
+                _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.964, 1.0, TimeSpan.FromMilliseconds(175))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                    FillBehavior = FillBehavior.Stop
+                });
+                _spriteScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.022, 1.0, TimeSpan.FromMilliseconds(175))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                    FillBehavior = FillBehavior.Stop
+                });
+                _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(1.6, 0.0, TimeSpan.FromMilliseconds(175))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                    FillBehavior = FillBehavior.Stop
+                });
+            }
+            else
+            {
+                _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, null);
+                _spritePrevImage.Opacity = 0.0;
+                _spriteImage.BeginAnimation(UIElement.OpacityProperty, null);
+                _spriteImage.Opacity = 1.0;
             }
         }
 
@@ -1149,18 +1300,25 @@ namespace QuietDeskPet
             Width = Math.Max(MinWindowWidth, _spriteWidth + 16);
             _spriteOffsetX = Math.Round((Width - _spriteWidth) / 2.0);
 
+            _spriteContainer.Width = _spriteWidth;
+            _spriteContainer.Height = _spriteHeight;
+            _spriteContainer.RenderTransformOrigin = new System.Windows.Point(0.5, isPeek ? 0.5 : SeatYRatio());
+            _spritePrevImage.Width = _spriteWidth;
+            _spritePrevImage.Height = _spriteHeight;
             _spriteImage.Width = _spriteWidth;
             _spriteImage.Height = _spriteHeight;
             _bubbleBorder.Margin = new Thickness(6, 0, 6, _spriteHeight + 4);
 
             if (!adjustPosition || !IsLoaded) return;
 
-            Rect wa = GetCurrentMonitorWorkAreaDip();
+            WinForms.Screen targetScreen = (isPeek && _dockTargetScreen != null) ? _dockTargetScreen : GetCurrentMonitorScreen();
+            Rect wa = ScreenRectToDip(targetScreen.WorkingArea);
             if (stateName == "peek_left")
             {
                 BeginAnimation(Window.TopProperty, null);
                 Left = wa.Left - _spriteOffsetX;
                 Top = wa.Bottom - Height;
+                _dockTargetScreen = null;
                 HideQuietBubbleImmediate();
             }
             else if (stateName == "peek_right")
@@ -1168,6 +1326,7 @@ namespace QuietDeskPet
                 BeginAnimation(Window.TopProperty, null);
                 Left = wa.Right - _spriteWidth - _spriteOffsetX;
                 Top = wa.Bottom - Height;
+                _dockTargetScreen = null;
                 HideQuietBubbleImmediate();
             }
             else if (wasPeeking && !isPeek)
@@ -1579,6 +1738,62 @@ namespace QuietDeskPet
             }
             menu.Items.Add(previewMenu);
 
+            if (HasFrame("reading") && HasFrame("reading_unveiled"))
+            {
+                var eyeStyleMenu = new WinForms.ToolStripMenuItem("抱木偶睁眼样式");
+                var subVeiled = new WinForms.ToolStripMenuItem("戴眼罩睁眼") { Checked = !_state.UnveiledOpenEyes };
+                subVeiled.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _state.UnveiledOpenEyes = false;
+                    SaveUserState();
+                    if (_state.HiddenToTray) ShowFromTray();
+                    StopMusic();
+                    _timeline.HandleEvent("pin", NowMs(), "reading");
+                    RenderIfChanged();
+                }));
+                eyeStyleMenu.DropDownItems.Add(subVeiled);
+
+                var subUnveiled = new WinForms.ToolStripMenuItem("摘眼罩偷偷睁眼") { Checked = _state.UnveiledOpenEyes };
+                subUnveiled.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _state.UnveiledOpenEyes = true;
+                    SaveUserState();
+                    if (_state.HiddenToTray) ShowFromTray();
+                    StopMusic();
+                    _timeline.HandleEvent("pin", NowMs(), "reading");
+                    RenderIfChanged();
+                }));
+                eyeStyleMenu.DropDownItems.Add(subUnveiled);
+                menu.Items.Add(eyeStyleMenu);
+            }
+
+            var actMenu = new WinForms.ToolStripMenuItem("活动感知（纯本地）");
+            var actStatus = new WinForms.ToolStripMenuItem("当前识别：" + _currentActivityLabel) { Enabled = false };
+            actMenu.DropDownItems.Add(actStatus);
+            actMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+
+            var itemActEnable = new WinForms.ToolStripMenuItem("根据游戏/文档/视频自动回应（不联网不截屏）") { Checked = _state.ActivityAware };
+            itemActEnable.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _state.ActivityAware = !_state.ActivityAware;
+                SaveUserState();
+            }));
+            actMenu.DropDownItems.Add(itemActEnable);
+
+            var itemFsDim = new WinForms.ToolStripMenuItem("全屏游戏/视频时自动半透明回避") { Checked = _state.FullscreenAutoDim };
+            itemFsDim.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _state.FullscreenAutoDim = !_state.FullscreenAutoDim;
+                if (!_state.FullscreenAutoDim && _isFullscreenDimmed)
+                {
+                    _isFullscreenDimmed = false;
+                    Opacity = ClampOpacity(_state.Opacity);
+                }
+                SaveUserState();
+            }));
+            actMenu.DropDownItems.Add(itemFsDim);
+            menu.Items.Add(actMenu);
+
             menu.Items.Add(new WinForms.ToolStripSeparator());
 
             var itemReduced = new WinForms.ToolStripMenuItem("减少动态效果") { Checked = _state.ReducedMotion };
@@ -1921,6 +2136,21 @@ namespace QuietDeskPet
                 Left = _windowStartLeft + dipDx;
                 Top = _windowStartTop + dipDy;
 
+                WinForms.Screen hintScreen;
+                string hintSide = DetectDragDockSide(currentScreen, out hintScreen);
+                if (hintSide != _dragDockHintSide)
+                {
+                    _dragDockHintSide = hintSide;
+                    if (hintSide != null)
+                    {
+                        ShowQuietBubble(hintSide == "left" ? "松手收至左侧探头" : "松手收至右侧探头");
+                    }
+                    else
+                    {
+                        HideQuietBubbleImmediate();
+                    }
+                }
+
                 if (_state.DragTilt && !_state.ReducedMotion)
                 {
                     double vx = dipDx - _lastDragDipX;
@@ -2002,8 +2232,34 @@ namespace QuietDeskPet
             }
         }
 
+        private string DetectDragDockSide(System.Windows.Point cursorPhysical, out WinForms.Screen curScreen)
+        {
+            curScreen = WinForms.Screen.FromPoint(new System.Drawing.Point(
+                (int)Math.Round(cursorPhysical.X),
+                (int)Math.Round(cursorPhysical.Y)));
+            Rect wa = ScreenRectToDip(curScreen.WorkingArea);
+            double spriteLeftScreen = Left + _spriteOffsetX;
+            double spriteRightScreen = spriteLeftScreen + _spriteWidth;
+
+            bool nearLeft = (spriteLeftScreen <= wa.Left + DockEdgeThreshold) ||
+                            (cursorPhysical.X <= curScreen.WorkingArea.Left + CursorEdgePhysicalThreshold);
+            bool nearRight = (spriteRightScreen >= wa.Right - DockEdgeThreshold) ||
+                             (cursorPhysical.X >= curScreen.WorkingArea.Right - CursorEdgePhysicalThreshold);
+
+            if (nearLeft && HasFrame("peek_left") && !HasAdjacentMonitorOnSide(curScreen, true))
+            {
+                return "left";
+            }
+            if (nearRight && HasFrame("peek_right") && !HasAdjacentMonitorOnSide(curScreen, false))
+            {
+                return "right";
+            }
+            return null;
+        }
+
         private void FinishDrag(bool cancelled)
         {
+            _dragDockHintSide = null;
             if (Math.Abs(_spriteTilt.Angle) > 0.05)
             {
                 var resetTilt = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(160))
@@ -2022,24 +2278,14 @@ namespace QuietDeskPet
                 return;
             }
 
-            WinForms.Screen curScreen = GetCurrentMonitorScreen();
-            Rect wa = ScreenRectToDip(curScreen.WorkingArea);
-            double spriteLeftScreen = Left + _spriteOffsetX;
-            double spriteRightScreen = spriteLeftScreen + _spriteWidth;
-
-            string dockSide = null;
-            if (spriteLeftScreen <= wa.Left + DockEdgeThreshold && HasFrame("peek_left") && !HasAdjacentMonitorOnSide(curScreen, true))
-            {
-                dockSide = "left";
-            }
-            else if (spriteRightScreen >= wa.Right - DockEdgeThreshold && HasFrame("peek_right") && !HasAdjacentMonitorOnSide(curScreen, false))
-            {
-                dockSide = "right";
-            }
+            System.Windows.Point cursorPhysical = GetCursorScreenPhysical();
+            WinForms.Screen curScreen;
+            string dockSide = DetectDragDockSide(cursorPhysical, out curScreen);
 
             if (dockSide != null)
             {
                 StopMusic();
+                _dockTargetScreen = curScreen;
                 _timeline.HandleEvent("drop", NowMs(), dockSide);
                 RenderIfChanged();
                 return;
@@ -2445,6 +2691,295 @@ namespace QuietDeskPet
             }
         }
 
+        private static readonly string[] GameProcessNames = new[]
+        {
+            "yuanshen", "genshinimpact", "starrail", "zenlesszonezero", "client-win64-shipping",
+            "league of legends", "leagueclientux", "valorant", "valorant-win64-shipping",
+            "cs2", "csgo", "dota2", "eldenring", "b1-win64-shipping", "cyberpunk2077",
+            "terraria", "stardew valley", "hollow_knight", "minecraft", "naraka", "pubg",
+            "tslgame", "apex", "r5apex", "overwatch", "palworld", "monsterhunter", "honkai",
+            "bh3", "pgr", "arknights", "bluearchive", "nikke", "wuthering", "snowbreak",
+            "gfl2", "endfield"
+        };
+
+        private static readonly string[] WorkProcessNames = new[]
+        {
+            "winword", "excel", "powerpnt", "wps", "et", "wpp", "obsidian", "notion", "typora",
+            "code", "devenv", "idea64", "pycharm64", "webstorm64", "rider64", "cursor",
+            "antigravity", "notepad++", "sublime_text", "acrord32", "acrobat", "foxitpdfreader",
+            "xmind", "figma", "photoshop", "blender", "unity", "unrealeditor", "windowsterminal"
+        };
+
+        private static readonly string[] VideoProcessNames = new[]
+        {
+            "potplayermini64", "potplayermini", "vlc", "mpv", "bilibili", "iqiyi", "qqlive", "youku"
+        };
+
+        private static readonly string[] MusicProcessNames = new[]
+        {
+            "cloudmusic", "qqmusic", "spotify", "kugou", "kwmusic", "foobar2000", "applemusic", "musicbee"
+        };
+
+        private static readonly string[] BrowserProcessNames = new[]
+        {
+            "msedge", "chrome", "firefox", "brave", "opera", "vivaldi", "360chrome", "qqbrowser", "quark"
+        };
+
+        private static readonly string[] VideoTitleKeywords = new[]
+        {
+            "哔哩哔哩", "bilibili", "youtube", "爱奇艺", "腾讯视频", "优酷", "芒果tv", "netflix",
+            "twitch", "抖音", "虎牙", "斗鱼", "樱花动漫", "番剧", "电影", "直播"
+        };
+
+        private static readonly string[] WorkTitleKeywords = new[]
+        {
+            "飞书文档", "腾讯文档", "语雀", "石墨文档", "google docs", "google sheets", "overleaf",
+            "github", "gitlab", "notion", "obsidian", "wps", "文档", "表格", "ppt", "简历", "论文"
+        };
+
+        private static readonly string[] MusicTitleKeywords = new[]
+        {
+            "网易云音乐", "qq音乐", "spotify", "酷狗", "apple music"
+        };
+
+        private static bool ContainsAnyExact(string value, string[] list)
+        {
+            for (int i = 0; i < list.Length; i++)
+            {
+                if (value == list[i]) return true;
+            }
+            return false;
+        }
+
+        private static bool ContainsAnySub(string value, string[] keywords)
+        {
+            for (int i = 0; i < keywords.Length; i++)
+            {
+                if (value.IndexOf(keywords[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static string ClassifyActivity(string procLower, string titleLower)
+        {
+            if (string.IsNullOrEmpty(procLower)) return "other";
+            if (procLower == "explorer" || procLower == "shellexperiencehost" || procLower == "searchhost" || procLower == "taskmgr")
+            {
+                return "other";
+            }
+            if (ContainsAnyExact(procLower, GameProcessNames) ||
+                (procLower == "javaw" && titleLower.IndexOf("minecraft", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return "game";
+            }
+            if (ContainsAnyExact(procLower, MusicProcessNames)) return "music";
+            if (ContainsAnyExact(procLower, VideoProcessNames)) return "video";
+            if (ContainsAnyExact(procLower, WorkProcessNames)) return "work";
+
+            if (ContainsAnyExact(procLower, BrowserProcessNames))
+            {
+                if (ContainsAnySub(titleLower, VideoTitleKeywords)) return "video";
+                if (ContainsAnySub(titleLower, MusicTitleKeywords)) return "music";
+                if (ContainsAnySub(titleLower, WorkTitleKeywords)) return "work";
+            }
+            return "other";
+        }
+
+        private static string GetActivityDisplayName(string category)
+        {
+            switch (category)
+            {
+                case "game": return "玩游戏中";
+                case "video": return "看视频 / 追番";
+                case "work": return "写文档 / 工作学习";
+                case "music": return "听歌中";
+                default: return "桌面日常";
+            }
+        }
+
+        private bool IsForegroundFullscreen(IntPtr fgHwnd, string procLower)
+        {
+            if (procLower == "explorer" || procLower == "progman" || procLower == "workerw" || procLower == "shellexperiencehost")
+            {
+                return false;
+            }
+            NativeMethods.RECT r;
+            if (!NativeMethods.GetWindowRect(fgHwnd, out r)) return false;
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w <= 0 || h <= 0) return false;
+            var scr = WinForms.Screen.FromRectangle(new System.Drawing.Rectangle(r.Left, r.Top, w, h));
+            var b = scr.Bounds;
+            return r.Left <= b.Left + 2 && r.Top <= b.Top + 2 && r.Right >= b.Right - 2 && r.Bottom >= b.Bottom - 2;
+        }
+
+        private void PollForegroundActivity()
+        {
+            if (_state.HiddenToTray || !IsVisible) return;
+
+            try
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg == IntPtr.Zero) return;
+                if (_hwndSource != null && fg == _hwndSource.Handle) return;
+
+                uint pid = 0;
+                NativeMethods.GetWindowThreadProcessId(fg, out pid);
+                string procLower = "";
+                if (pid != 0)
+                {
+                    try
+                    {
+                        using (var p = Process.GetProcessById((int)pid))
+                        {
+                            procLower = (p.ProcessName ?? "").ToLowerInvariant();
+                        }
+                    }
+                    catch { }
+                }
+
+                var sb = new StringBuilder(256);
+                NativeMethods.GetWindowText(fg, sb, sb.Capacity);
+                string titleLower = sb.ToString().ToLowerInvariant();
+
+                // Fullscreen game/video gentle opacity dim so pet never obstructs full-screen experience
+                bool isFs = _state.FullscreenAutoDim && IsForegroundFullscreen(fg, procLower);
+                if (isFs && !_isFullscreenDimmed && !_isDragging)
+                {
+                    _isFullscreenDimmed = true;
+                    Opacity = Math.Min(ClampOpacity(_state.Opacity), 0.30);
+                }
+                else if (!isFs && _isFullscreenDimmed)
+                {
+                    _isFullscreenDimmed = false;
+                    Opacity = ClampOpacity(_state.Opacity);
+                }
+
+                string cat = ClassifyActivity(procLower, titleLower);
+                _currentActivityLabel = GetActivityDisplayName(cat);
+
+                if (!_state.ActivityAware || _isDragging || _isCurrentlyPeeking || _isMusicPlaying) return;
+                if (!string.IsNullOrEmpty(_timeline.Pin)) return;
+
+                long now = NowMs();
+
+                // Track continuous focused work for gentle 40-minute break reminder
+                if (cat == "work")
+                {
+                    if (_workContinuousStartMs < 0)
+                    {
+                        _workContinuousStartMs = now;
+                        _workBreakReminded = false;
+                    }
+                    else if (!_workBreakReminded && now - _workContinuousStartMs >= 2400000) // 40 min
+                    {
+                        _workBreakReminded = true;
+                        _lastActivityReactMs = now;
+                        TriggerActivityReaction("work_long", new[] { "tea", "companion", "smile" }, now);
+                        return;
+                    }
+                }
+                else
+                {
+                    _workContinuousStartMs = -1;
+                    _workBreakReminded = false;
+                }
+
+                // Late-night gentle sleep reminder (00:30 - 05:00, at most once every 45 min)
+                DateTime localNow = DateTime.Now;
+                bool isLateNight = (localNow.Hour >= 0 && localNow.Hour < 5) && !(localNow.Hour == 0 && localNow.Minute < 30);
+                if (isLateNight && now - _lastLateNightReactMs >= 2700000 && now - _lastActivityReactMs >= 180000)
+                {
+                    _lastLateNightReactMs = now;
+                    _lastActivityReactMs = now;
+                    TriggerActivityReaction("late_night", new[] { "doze", "tea", "smile" }, now);
+                    return;
+                }
+
+                // Debounce: require 2 consecutive polls (~6 seconds) in the same new category
+                if (cat == _pendingCategory)
+                {
+                    _pendingCategoryTicks++;
+                }
+                else
+                {
+                    _pendingCategory = cat;
+                    _pendingCategoryTicks = 1;
+                }
+
+                if (_pendingCategoryTicks < 2 || cat == _lastDetectedCategory) return;
+                _lastDetectedCategory = cat;
+                if (cat == "other") return;
+
+                // Respect polite 60-second cooldown between scene-change reactions
+                if (now - _lastActivityReactMs < 60000) return;
+                _lastActivityReactMs = now;
+
+                if (cat == "game")
+                {
+                    TriggerActivityReaction("game", new[] { "curious", "feast", "smile" }, now);
+                }
+                else if (cat == "video")
+                {
+                    TriggerActivityReaction("video", new[] { "feast", "tea", "smile" }, now);
+                }
+                else if (cat == "work")
+                {
+                    TriggerActivityReaction("work", new[] { "tea", "companion", "pray" }, now);
+                }
+                else if (cat == "music")
+                {
+                    // Silent sing pose only — never competes with user's music player!
+                    TriggerActivityReaction("music", new[] { "sing", "smile" }, now);
+                }
+            }
+            catch { }
+        }
+
+        private void TriggerActivityReaction(string key, string[] preferredFrames, long nowMs)
+        {
+            if (preferredFrames != null)
+            {
+                for (int i = 0; i < preferredFrames.Length; i++)
+                {
+                    if (HasFrame(preferredFrames[i]))
+                    {
+                        _timeline.PlayIfAvailable(new[] { preferredFrames[i] }, nowMs);
+                        RenderIfChanged();
+                        break;
+                    }
+                }
+            }
+
+            string line = PickActivityLine(key);
+            if (!string.IsNullOrEmpty(line))
+            {
+                ShowQuietBubble(line);
+            }
+        }
+
+        private string PickActivityLine(string key)
+        {
+            if (_activePack != null && _activePack.ActivityLines != null)
+            {
+                string[] custom;
+                if (_activePack.ActivityLines.TryGetValue(key, out custom) && custom != null && custom.Length > 0)
+                {
+                    return custom[_rng.Next(0, custom.Length)];
+                }
+            }
+            switch (key)
+            {
+                case "game": return "在玩游戏呀，我在旁边安静陪你看。";
+                case "video": return "在看视频吗？我也拿块小点心一起看。";
+                case "work": return "在忙正事呀，我安静坐着不打扰你。";
+                case "work_long": return "忙了这么久，先喝口热茶歇一会儿吧。";
+                case "music": return "这首歌听起来很安宁呢…";
+                case "late_night": return "夜深啦，记得早点休息哦。";
+                default: return null;
+            }
+        }
+
         private static double ClampOpacity(double value)
         {
             if (value < 0.4) return 0.4;
@@ -2533,6 +3068,7 @@ namespace QuietDeskPet
             StopMusic();
             _tickTimer.Stop();
             _bubbleTimer.Stop();
+            if (_activityTimer != null) _activityTimer.Stop();
 
             if (_hotkeyRegistered && _hwndSource != null)
             {
