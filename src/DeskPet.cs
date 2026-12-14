@@ -496,6 +496,18 @@ namespace QuietDeskPet
                         Pin = "reading";
                     }
                 }
+                else if (last == "tea" && Pin == "tea")
+                {
+                    // Stay holding her teacup when pinned in tea so user can read her tea-party lines (double-click to switch)!
+                    if (nowMs - _lastTapMs < 380 && Has("moonlight"))
+                    {
+                        PlayIfAvailable(new[] { "moonlight" }, nowMs);
+                    }
+                    else
+                    {
+                        Pin = "tea";
+                    }
+                }
                 else if (nowMs - _lastTapMs < 380 && (Has("moonlight") || Has("eclipse") || Has("smile_warm") || Has("smile")))
                 {
                     string special = Has("moonlight") ? "moonlight" : (Has("eclipse") ? "eclipse" : (Has("smile_warm") ? "smile_warm" : "smile"));
@@ -631,6 +643,7 @@ namespace QuietDeskPet
         private double _wingBurstAmp = 0.0;
         private long _lastHandledSpontaneousMs = -1;
         private int _lastReadingLineIndex = -1;
+        private int _lastTeaLineIndex = -1;
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private PetTimeline _timeline;
@@ -1641,6 +1654,10 @@ namespace QuietDeskPet
                     string sLine = PickActivityLine("idle_" + active);
                     if (!string.IsNullOrEmpty(sLine)) ShowQuietBubble(sLine);
                 }
+                else if (active == "tea")
+                {
+                    ShowTeaLine();
+                }
             }
 
             if (enteringPeek || leavingPeek)
@@ -2083,6 +2100,7 @@ namespace QuietDeskPet
                     else _timeline.HandleEvent("pin", NowMs(), stateKey);
                     RenderIfChanged();
                     if (stateKey == "reading") ShowReadingLine();
+                    else if (stateKey == "tea") ShowTeaLine();
                     else if (stateKey == "moonlight") ShowActivityBubbleIfAny("moonlight");
                     else HideQuietBubbleImmediate();
                 }));
@@ -2154,6 +2172,7 @@ namespace QuietDeskPet
                     _timeline.HandleEvent("show", NowMs(), frameKey);
                     RenderIfChanged();
                     if (frameKey == "reading" || frameKey == "reading_unveiled") ShowReadingLine();
+                    else if (frameKey == "tea") ShowTeaLine();
                     else if (frameKey == "moonlight") ShowActivityBubbleIfAny("moonlight");
                 }));
                 previewMenu.DropDownItems.Add(sub);
@@ -2687,6 +2706,10 @@ namespace QuietDeskPet
                 else if (afterTap == "reading")
                 {
                     ShowReadingLine();
+                }
+                else if (afterTap == "tea")
+                {
+                    ShowTeaLine();
                 }
                 else if (afterTap == "moonlight")
                 {
@@ -3454,18 +3477,23 @@ namespace QuietDeskPet
 
         private void ShowReadingLine()
         {
+            ShowSequentialActivityLine("reading", ref _lastReadingLineIndex);
+        }
+
+        private void ShowTeaLine()
+        {
+            ShowSequentialActivityLine("tea", ref _lastTeaLineIndex);
+        }
+
+        private void ShowSequentialActivityLine(string key, ref int lastIndex)
+        {
             if (_activePack != null && _activePack.ActivityLines != null)
             {
                 string[] lines;
-                if (_activePack.ActivityLines.TryGetValue("reading", out lines) && lines != null && lines.Length > 0)
+                if (_activePack.ActivityLines.TryGetValue(key, out lines) && lines != null && lines.Length > 0)
                 {
-                    int idx = _lastReadingLineIndex;
-                    if (lines.Length == 1) idx = 0;
-                    else
-                    {
-                        idx = (_lastReadingLineIndex + 1) % lines.Length;
-                    }
-                    _lastReadingLineIndex = idx;
+                    int idx = (lines.Length == 1) ? 0 : ((lastIndex + 1) % lines.Length);
+                    lastIndex = idx;
                     ShowQuietBubble(lines[idx]);
                     return;
                 }
