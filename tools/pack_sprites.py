@@ -62,8 +62,25 @@ def key_green_screen(arr_rgb):
     )
 
 
-def key_exterior_flood(arr_rgb, bg_rgb, tol=36.0):
-    """Exterior BFS flood-fill from image borders for non-green solid backgrounds (e.g. grey/white/blue)."""
+def _dilate_bool(mask, radius=1):
+    out = mask.copy()
+    for _ in range(radius):
+        p = np.pad(out, 1, mode="constant", constant_values=False)
+        out = (
+            p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] |
+            p[1:-1, :-2] | p[1:-1, 2:] |
+            p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+        )
+    return out
+
+
+def key_exterior_flood(arr_rgb, bg_rgb, tol=38.0, hole_core_tol=16.0, hole_min_px=12):
+    """
+    Solid-background keying with:
+      1) Exterior BFS flood-fill from image borders,
+      2) Enclosed background pocket removal (hair/arm gaps matching exact bg color),
+      3) Soft anti-aliased 2px boundary feathering + background-color unmixing (zero halo).
+    """
     h, w, _ = arr_rgb.shape
     dist = np.linalg.norm(arr_rgb - bg_rgb.reshape(1, 1, 3), axis=-1)
     bg_candidate = dist <= tol
@@ -92,10 +109,58 @@ def key_exterior_flood(arr_rgb, bg_rgb, tol=36.0):
                 visited[ny, nx] = True
                 q.append((ny, nx))
 
+    # Remove genuine enclosed background pockets (e.g. gaps between hair locks/limbs)
+    core_holes = (dist <= hole_core_tol) & (~visited)
+    if np.any(core_holes):
+        seen_core = np.zeros((h, w), dtype=bool)
+        ys, xs = np.where(core_holes)
+        for sy, sx in zip(ys.tolist(), xs.tolist()):
+            if seen_core[sy, sx]:
+                continue
+            comp = []
+            cq = deque([(sy, sx)])
+            seen_core[sy, sx] = True
+            while cq:
+                cy, cx = cq.popleft()
+                comp.append((cy, cx))
+                for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                    if 0 <= ny < h and 0 <= nx < w and not seen_core[ny, nx] and core_holes[ny, nx]:
+                        seen_core[ny, nx] = True
+                        cq.append((ny, nx))
+            if len(comp) >= hole_min_px:
+                hq = deque()
+                for cy, cx in comp:
+                    if not visited[cy, cx]:
+                        visited[cy, cx] = True
+                        hq.append((cy, cx))
+                while hq:
+                    cy, cx = hq.popleft()
+                    for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+                        if 0 <= ny < h and 0 <= nx < w and not visited[ny, nx] and bg_candidate[ny, nx]:
+                            visited[ny, nx] = True
+                            hq.append((ny, nx))
+
     alpha = np.where(visited, 0.0, 1.0).astype(np.float32)
-    r = np.where(visited, 0.0, arr_rgb[:, :, 0])
-    g = np.where(visited, 0.0, arr_rgb[:, :, 1])
-    b = np.where(visited, 0.0, arr_rgb[:, :, 2])
+    r = arr_rgb[:, :, 0].copy()
+    g = arr_rgb[:, :, 1].copy()
+    b = arr_rgb[:, :, 2].copy()
+
+    # Soft anti-aliasing + background-color unmixing on 2px perimeter bordering bg
+    ring = _dilate_bool(visited, radius=2) & (~visited)
+    edge_alpha = np.clip((dist - 16.0) / (68.0 - 16.0), 0.0, 1.0)
+    alpha = np.where(ring, np.minimum(alpha, edge_alpha), alpha)
+
+    semi = ring & (alpha > 0.02) & (alpha < 0.99)
+    safe_a = np.where(semi, alpha, 1.0)
+    r = np.where(semi, np.clip((r - (1.0 - safe_a) * bg_rgb[0]) / safe_a, 0.0, 255.0), r)
+    g = np.where(semi, np.clip((g - (1.0 - safe_a) * bg_rgb[1]) / safe_a, 0.0, 255.0), g)
+    b = np.where(semi, np.clip((b - (1.0 - safe_a) * bg_rgb[2]) / safe_a, 0.0, 255.0), b)
+
+    mask0 = alpha <= 0.02
+    r = np.where(mask0, 0.0, r)
+    g = np.where(mask0, 0.0, g)
+    b = np.where(mask0, 0.0, b)
+    alpha = np.where(mask0, 0.0, alpha)
     return r, g, b, alpha
 
 
@@ -182,6 +247,7 @@ def main():
     ap.add_argument("--out-root", default=r"E:\google\quiet-deskpet\characters", help="Target characters/ root")
     ap.add_argument("--bg", choices=["auto", "green", "flood"], default="auto", help="Background keying mode")
     ap.add_argument("--seat-y", type=int, default=1080, help="Seat anchor Y on 1086x1448 canvas")
+    ap.add_argument("--clean", action="store_true", help="Remove stale PNGs in sprites/ not present in --input")
     args = ap.parse_args()
 
     pack_dir = os.path.join(args.out_root, args.id)
@@ -201,6 +267,13 @@ def main():
         print(f"ERROR: No matching sprite files found in {args.input}")
         print(f"Expected filenames like: {', '.join(KNOWN_FRAMES[:8])} (.png/.jpg/.webp)")
         sys.exit(1)
+
+    if args.clean:
+        keep_names = {f"{k}.png" for k, _ in found}
+        for existing in os.listdir(sprite_out):
+            if existing.lower().endswith(".png") and existing not in keep_names:
+                os.remove(os.path.join(sprite_out, existing))
+                print(f"CLEANED STALE | {existing}")
 
     found.sort(key=lambda pair: KNOWN_FRAMES.index(pair[0]))
     rendered = []
