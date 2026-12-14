@@ -395,7 +395,7 @@ namespace QuietDeskPet
         private const double TaskbarSnapThreshold = 24.0;
         private const byte AlphaHitThreshold = 40;
 
-        private static readonly int[] HeightPresets = new[] { 144, 176, 192, 208, 224 };
+        private static readonly int[] HeightPresets = new[] { 144, 176, 192, 224, 256, 288 };
         private static readonly string[] AllFrameNames = new[]
         {
             "idle", "blink", "smile", "drag", "landing", "wave",
@@ -612,7 +612,7 @@ namespace QuietDeskPet
                 string path = ResolvePackSpritePath(pack, name);
                 if (!string.IsNullOrEmpty(path))
                 {
-                    BitmapImage bmp = LoadBitmapReadOnly(path, 512);
+                    BitmapImage bmp = LoadBitmapReadOnly(path, 640);
                     if (bmp != null) _sprites[name] = bmp;
 
                     AlphaMask mask = BuildAlphaMask(path);
@@ -1234,7 +1234,7 @@ namespace QuietDeskPet
             foreach (int h in HeightPresets)
             {
                 int val = h;
-                var sub = new WinForms.ToolStripMenuItem(val + " px" + (val == 192 ? "（推荐）" : ""))
+                var sub = new WinForms.ToolStripMenuItem(val + " px" + (val == (_activePack != null ? _activePack.DefaultHeight : 192) ? "（推荐）" : ""))
                 {
                     Checked = _state.SpriteHeight == val
                 };

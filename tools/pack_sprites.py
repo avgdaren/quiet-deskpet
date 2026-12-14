@@ -2,11 +2,17 @@
 Quiet DeskPet Studio Sprite Packager (tools/pack_sprites.py)
 
 Converts raw generated character images (green-screen #00FF00, solid color, or RGBA)
-into clean, aligned 1086x1448 RGBA sprites ready for quiet-deskpet/characters/<id>/.
+into clean, pixel-locked RGBA sprites ready for quiet-deskpet/characters/<id>/.
+
+Features:
+  - Auto chroma-key (green screen) or solid-bg exterior flood + enclosed-hole cutout + 2px anti-aliased despill
+  - Union-bbox tight vertical packing (--tight, default ON): eliminates wasted top/bottom canvas padding
+    so every character fills ~98% of the rendered height consistently at 192px (matching 100%-fill packs!)
+  - Auto-updates CanvasWidth / CanvasHeight / SeatAnchorX / SeatAnchorY in character.json when --update-config is set
+  - Generates dual dark/light 192px QA sheet (qa_192px.png)
 
 Usage:
-  python pack_sprites.py --id navia --name "娜维娅" --input "E:/google/deskpet-art-studio/input_raw/navia"
-  python pack_sprites.py --id columbina --input "E:/google/deskpet-art-studio/input_raw/columbina" --bg green
+  python pack_sprites.py --id columbina --input "E:/google/deskpet-art-studio/input_raw/columbina" --bg flood --clean --update-config
 """
 import argparse
 import json
@@ -16,7 +22,6 @@ from collections import deque
 import numpy as np
 from PIL import Image, ImageDraw
 
-TARGET_W, TARGET_H = 1086, 1448
 KNOWN_FRAMES = [
     "idle", "blink", "smile", "smile_warm", "curious", "listening",
     "wave", "drag", "landing", "hair_tuck",
@@ -48,7 +53,6 @@ def key_green_screen(arr_rgb):
     lo, hi = 18.0, 72.0
     alpha = np.clip((hi - g_excess) / (hi - lo), 0.0, 1.0)
 
-    # Despill green fringe on edge & semi-transparent pixels
     g_clean = np.where(g_excess > 0.0, max_rb, g)
     semi = (alpha > 0.0) & (alpha < 0.98)
     g_clean = np.where(semi, np.minimum(g_clean, (r + b) * 0.52 + 6.0), g_clean)
@@ -109,7 +113,6 @@ def key_exterior_flood(arr_rgb, bg_rgb, tol=38.0, hole_core_tol=16.0, hole_min_p
                 visited[ny, nx] = True
                 q.append((ny, nx))
 
-    # Remove genuine enclosed background pockets (e.g. gaps between hair locks/limbs)
     core_holes = (dist <= hole_core_tol) & (~visited)
     if np.any(core_holes):
         seen_core = np.zeros((h, w), dtype=bool)
@@ -145,7 +148,6 @@ def key_exterior_flood(arr_rgb, bg_rgb, tol=38.0, hole_core_tol=16.0, hole_min_p
     g = arr_rgb[:, :, 1].copy()
     b = arr_rgb[:, :, 2].copy()
 
-    # Soft anti-aliasing + background-color unmixing on 2px perimeter bordering bg
     ring = _dilate_bool(visited, radius=2) & (~visited)
     edge_alpha = np.clip((dist - 16.0) / (68.0 - 16.0), 0.0, 1.0)
     alpha = np.where(ring, np.minimum(alpha, edge_alpha), alpha)
@@ -164,18 +166,12 @@ def key_exterior_flood(arr_rgb, bg_rgb, tol=38.0, hole_core_tol=16.0, hole_min_p
     return r, g, b, alpha
 
 
-def process_sprite(src_path, bg_mode="auto", align_edge=None):
+def key_to_premultiplied(src_path, bg_mode="auto"):
+    """Load and key an image into premultiplied RGBA PIL Image + raw alpha bbox."""
     im_raw = Image.open(src_path)
-    if im_raw.mode == "RGBA":
-        a_ext = im_raw.getchannel("A").getextrema()
-        if a_ext[0] < 10:
-            # Already has real alpha transparency! Just resize cleanly with premultiplied Lanczos
-            arr = np.asarray(im_raw, dtype=np.float32)
-            r_out, g_out, b_out, a_out = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3] / 255.0
-        else:
-            arr_rgb = np.asarray(im_raw.convert("RGB"), dtype=np.float32)
-            mode, bg_rgb = (bg_mode, np.array([0, 255, 0], dtype=np.float32)) if bg_mode != "auto" else detect_bg_mode(arr_rgb)
-            r_out, g_out, b_out, a_out = key_green_screen(arr_rgb) if mode == "green" else key_exterior_flood(arr_rgb, bg_rgb)
+    if im_raw.mode == "RGBA" and im_raw.getchannel("A").getextrema()[0] < 10:
+        arr = np.asarray(im_raw, dtype=np.float32)
+        r_out, g_out, b_out, a_out = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2], arr[:, :, 3] / 255.0
     else:
         arr_rgb = np.asarray(im_raw.convert("RGB"), dtype=np.float32)
         if bg_mode == "green":
@@ -189,20 +185,11 @@ def process_sprite(src_path, bg_mode="auto", align_edge=None):
 
     rgba_pm = np.stack([r_out * a_out, g_out * a_out, b_out * a_out, a_out * 255.0], axis=-1)
     im_pm = Image.fromarray(np.clip(rgba_pm, 0, 255).astype(np.uint8), mode="RGBA")
+    return im_pm
 
-    # Fit cleanly into exact 1086x1448 preserving aspect ratio (no stretching)
-    src_w, src_h = im_pm.size
-    scale = min(TARGET_W / float(src_w), TARGET_H / float(src_h))
-    new_w = int(round(src_w * scale))
-    new_h = int(round(src_h * scale))
-    im_scaled = im_pm.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-    canvas = Image.new("RGBA", (TARGET_W, TARGET_H), (0, 0, 0, 0))
-    ox = (TARGET_W - new_w) // 2
-    oy = (TARGET_H - new_h) // 2
-    canvas.paste(im_scaled, (ox, oy))
-
-    rs_arr = np.asarray(canvas, dtype=np.float32)
+def unpremultiply_canvas(canvas_pm):
+    rs_arr = np.asarray(canvas_pm, dtype=np.float32)
     a_rs = rs_arr[:, :, 3] / 255.0
     safe_a = np.where(a_rs > 0.015, a_rs, 1.0)
     out = np.zeros_like(rs_arr)
@@ -210,29 +197,47 @@ def process_sprite(src_path, bg_mode="auto", align_edge=None):
     out[:, :, 1] = np.where(a_rs > 0.015, np.clip(rs_arr[:, :, 1] / safe_a, 0, 255), 0)
     out[:, :, 2] = np.where(a_rs > 0.015, np.clip(rs_arr[:, :, 2] / safe_a, 0, 255), 0)
     out[:, :, 3] = np.where(a_rs > 0.015, rs_arr[:, :, 3], 0)
-    res = Image.fromarray(out.astype(np.uint8), mode="RGBA")
+    return Image.fromarray(out.astype(np.uint8), mode="RGBA")
+
+
+def place_into_canvas(im_pm, crop_box, target_w, target_h, pad_px=8, align_edge=None):
+    """Crop premultiplied RGBA to crop_box (if set), scale cleanly into target_w x target_h, and unpremultiply."""
+    src = im_pm.crop(crop_box) if crop_box is not None else im_pm
+    src_w, src_h = src.size
+    avail_w = max(1, target_w - pad_px * 2)
+    avail_h = max(1, target_h - pad_px * 2)
+    scale = min(avail_w / float(src_w), avail_h / float(src_h))
+    new_w = int(round(src_w * scale))
+    new_h = int(round(src_h * scale))
+    im_scaled = src.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    ox = (target_w - new_w) // 2
+    oy = (target_h - new_h) // 2
+    canvas.paste(im_scaled, (ox, oy))
+    res = unpremultiply_canvas(canvas)
 
     if align_edge in ("left", "right"):
         a_mat = np.asarray(res.getchannel("A"))
         col_fill = (a_mat > 128).mean(axis=0)
-        hits = np.where(col_fill > 0.35)[0]
+        hits = np.where(col_fill > 0.25)[0]
         if align_edge == "left" and len(hits) > 0:
             clip_x = int(hits[0])
-            cropped = res.crop((clip_x, 0, TARGET_W, TARGET_H))
-            shifted = Image.new("RGBA", (TARGET_W, TARGET_H), (0, 0, 0, 0))
+            cropped = res.crop((clip_x, 0, target_w, target_h))
+            shifted = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
             shifted.paste(cropped, (0, 0))
             res = shifted
         elif align_edge == "right" and len(hits) > 0:
             clip_x = int(hits[-1]) + 1
-            cropped = res.crop((0, 0, clip_x, TARGET_H))
-            shifted = Image.new("RGBA", (TARGET_W, TARGET_H), (0, 0, 0, 0))
-            shifted.paste(cropped, (TARGET_W - clip_x, 0))
+            cropped = res.crop((0, 0, clip_x, target_h))
+            shifted = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+            shifted.paste(cropped, (target_w - clip_x, 0))
             res = shifted
 
         bbox = res.getchannel("A").getbbox()
-        if bbox and bbox[3] < TARGET_H:
-            dy = TARGET_H - bbox[3]
-            shifted = Image.new("RGBA", (TARGET_W, TARGET_H), (0, 0, 0, 0))
+        if bbox and bbox[3] < target_h:
+            dy = target_h - bbox[3]
+            shifted = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
             shifted.paste(res, (0, dy))
             res = shifted
 
@@ -243,11 +248,14 @@ def main():
     ap = argparse.ArgumentParser(description="Quiet DeskPet Sprite Packager")
     ap.add_argument("--id", required=True, help="Character folder ID (e.g. columbina, navia, sandrone)")
     ap.add_argument("--name", default="", help="Display name (e.g. 哥伦比娅)")
-    ap.add_argument("--input", required=True, help="Folder containing raw sprites (idle.png/jpg, blink.png/jpg, ...)")
+    ap.add_argument("--input", required=True, help="Folder containing raw sprites (idle.png, smile.png, ...)")
     ap.add_argument("--out-root", default=r"E:\google\quiet-deskpet\characters", help="Target characters/ root")
     ap.add_argument("--bg", choices=["auto", "green", "flood"], default="auto", help="Background keying mode")
-    ap.add_argument("--seat-y", type=int, default=1080, help="Seat anchor Y on 1086x1448 canvas")
+    ap.add_argument("--target-h", type=int, default=1280, help="Target output canvas height (default 1280)")
+    ap.add_argument("--seat-ratio", type=float, default=0.74, help="Seat anchor Y ratio within tight silhouette (0.0-1.0)")
+    ap.add_argument("--no-tight", action="store_true", help="Disable union-bbox tight vertical fill (legacy 1086x1448)")
     ap.add_argument("--clean", action="store_true", help="Remove stale PNGs in sprites/ not present in --input")
+    ap.add_argument("--update-config", action="store_true", help="Update CanvasWidth/Height/SeatAnchor in existing character.json")
     args = ap.parse_args()
 
     pack_dir = os.path.join(args.out_root, args.id)
@@ -265,7 +273,6 @@ def main():
 
     if not found:
         print(f"ERROR: No matching sprite files found in {args.input}")
-        print(f"Expected filenames like: {', '.join(KNOWN_FRAMES[:8])} (.png/.jpg/.webp)")
         sys.exit(1)
 
     if args.clean:
@@ -276,17 +283,61 @@ def main():
                 print(f"CLEANED STALE | {existing}")
 
     found.sort(key=lambda pair: KNOWN_FRAMES.index(pair[0]))
-    rendered = []
+
+    # Pass 1: key all frames and compute shared union bbox across all sitting frames
+    keyed = {}
+    union_bbox = None
     for key, src in found:
-        align = "left" if key == "peek_left" else ("right" if key == "peek_right" else None)
-        im = process_sprite(src, bg_mode=args.bg, align_edge=align)
+        im_pm = key_to_premultiplied(src, bg_mode=args.bg)
+        keyed[key] = im_pm
+        if not key.startswith("peek_"):
+            bb = im_pm.getchannel("A").getbbox()
+            if bb:
+                if union_bbox is None:
+                    union_bbox = list(bb)
+                else:
+                    union_bbox[0] = min(union_bbox[0], bb[0])
+                    union_bbox[1] = min(union_bbox[1], bb[1])
+                    union_bbox[2] = max(union_bbox[2], bb[2])
+                    union_bbox[3] = max(union_bbox[3], bb[3])
+
+    if args.no_tight or union_bbox is None:
+        target_w, target_h = 1086, 1448
+        sit_crop = None
+        pad_px = 0
+        seat_x = target_w // 2
+        seat_y = int(round(target_h * args.seat_ratio))
+    else:
+        ux0, uy0, ux1, uy1 = union_bbox
+        uw = ux1 - ux0
+        uh = uy1 - uy0
+        pad_px = 8
+        target_h = args.target_h
+        # Compute clean even canvas width matching union silhouette aspect ratio (fills ~98.8% vertically!)
+        avail_h = target_h - pad_px * 2
+        target_w = int(round((uw / float(uh)) * avail_h)) + pad_px * 2
+        if target_w % 2 != 0:
+            target_w += 1
+        sit_crop = (ux0, uy0, ux1, uy1)
+        seat_x = target_w // 2
+        seat_y = int(round(pad_px + avail_h * args.seat_ratio))
+        print(f"TIGHT_UNION | raw_bbox={tuple(union_bbox)} ({uw}x{uh}) -> canvas={target_w}x{target_h}, seat=({seat_x},{seat_y})")
+
+    rendered = []
+    for key, _ in found:
+        im_pm = keyed[key]
+        if key.startswith("peek_"):
+            align = "left" if key == "peek_left" else "right"
+            im = place_into_canvas(im_pm, None, target_w, target_h, pad_px=0, align_edge=align)
+        else:
+            im = place_into_canvas(im_pm, sit_crop, target_w, target_h, pad_px=pad_px, align_edge=None)
         dst = os.path.join(sprite_out, f"{key}.png")
         im.save(dst, "PNG", optimize=True)
         bbox = im.getchannel("A").getbbox()
-        print(f"OK | {key}.png -> {dst} | bbox={bbox}")
+        fill_pct = ((bbox[3] - bbox[1]) / float(target_h) * 100.0) if bbox else 0.0
+        print(f"OK | {key}.png -> {target_w}x{target_h} | bbox={bbox} | fill_h={fill_pct:.1f}%")
         rendered.append((key, im))
 
-    # Scaffold character.json only if not already present
     cfg_path = os.path.join(pack_dir, "character.json")
     if not os.path.exists(cfg_path):
         cfg = {
@@ -295,13 +346,14 @@ def main():
             "Subtitle": "",
             "Author": "avgdaren",
             "SourceNote": "Quiet DeskPet character pack",
-            "CanvasWidth": TARGET_W,
-            "CanvasHeight": TARGET_H,
+            "CanvasWidth": target_w,
+            "CanvasHeight": target_h,
             "DefaultHeight": 192,
             "PeekHeight": 112,
-            "SeatAnchorX": 543,
-            "SeatAnchorY": args.seat_y,
+            "SeatAnchorX": seat_x,
+            "SeatAnchorY": seat_y,
             "CompanionLabel": "小憩",
+            "ReadingLabel": "读书",
             "BubbleBgHex": "#F8F6F2",
             "BubbleBorderHex": "#D4C8BC",
             "BubbleTextHex": "#3A322E",
@@ -311,13 +363,26 @@ def main():
         with open(cfg_path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         print(f"CREATED | {cfg_path}")
+    elif args.update_config:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        cfg["CanvasWidth"] = target_w
+        cfg["CanvasHeight"] = target_h
+        cfg["SeatAnchorX"] = seat_x
+        cfg["SeatAnchorY"] = seat_y
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        print(f"UPDATED CONFIG | {cfg_path} ({target_w}x{target_h}, seat={seat_x},{seat_y})")
     else:
         print(f"KEPT EXISTING | {cfg_path}")
 
-    # Generate dual dark/light 192px QA sheet right in pack_dir/qa_192px.png
+    # Generate dual dark/light 192px QA sheet using exact aspect ratio
+    thumb_h = 192
+    thumb_w = int(round(thumb_h * target_w / float(target_h)))
     cols = min(5, max(1, len(rendered)))
     rows = (len(rendered) + cols - 1) // cols
-    cell_w, cell_h = 160, 224
+    cell_w = max(168, thumb_w + 20)
+    cell_h = 228
     sheet = Image.new("RGB", (cols * cell_w, rows * cell_h * 2), (40, 48, 62))
     draw = ImageDraw.Draw(sheet)
     for bg_idx, bg_col in enumerate([(40, 48, 62), (242, 240, 236)]):
@@ -326,14 +391,14 @@ def main():
         txt_col = (232, 238, 248) if bg_idx == 0 else (38, 42, 54)
         for i, (key, im) in enumerate(rendered):
             r, c = i // cols, i % cols
-            cx = c * cell_w + (cell_w - 144) // 2
+            cx = c * cell_w + (cell_w - thumb_w) // 2
             cy = y_off + r * cell_h + 6
-            thumb = im.resize((144, 192), Image.Resampling.LANCZOS)
+            thumb = im.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
             sheet.paste(thumb, (cx, cy), thumb)
             if not key.startswith("peek_"):
-                sy = cy + int(round(192 * args.seat_y / float(TARGET_H)))
-                draw.line([(cx, sy), (cx + 144, sy)], fill=(130, 175, 240), width=1)
-            draw.text((c * cell_w + 10, y_off + r * cell_h + 202), key, fill=txt_col)
+                sy = cy + int(round(thumb_h * seat_y / float(target_h)))
+                draw.line([(cx, sy), (cx + thumb_w, sy)], fill=(130, 175, 240), width=1)
+            draw.text((c * cell_w + 10, y_off + r * cell_h + 204), key, fill=txt_col)
 
     qa_path = os.path.join(pack_dir, "qa_192px.png")
     sheet.save(qa_path, "PNG")
