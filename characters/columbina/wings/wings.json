@@ -1,0 +1,77 @@
+{
+  "CanvasWidth": 554,
+  "CanvasHeight": 640,
+  "CutoutFile": "wing_cutout.png",
+  "SkipFrames": [
+    "eclipse",
+    "peek_left",
+    "peek_right"
+  ],
+  "Wings": [
+    {
+      "Id": "wing_ul",
+      "File": "wing_ul.png",
+      "X": 144,
+      "Y": 6,
+      "W": 99,
+      "H": 114,
+      "PivotX": 219,
+      "PivotY": 98,
+      "Side": -1,
+      "Phase": 0.0,
+      "Amp": 1.0
+    },
+    {
+      "Id": "wing_ur",
+      "File": "wing_ur.png",
+      "X": 284,
+      "Y": 13,
+      "W": 78,
+      "H": 88,
+      "PivotX": 308,
+      "PivotY": 84,
+      "Side": 1,
+      "Phase": 0.18,
+      "Amp": 1.0
+    },
+    {
+      "Id": "wing_ml",
+      "File": "wing_ml.png",
+      "X": 105,
+      "Y": 104,
+      "W": 103,
+      "H": 64,
+      "PivotX": 195,
+      "PivotY": 138,
+      "Side": -1,
+      "Phase": -0.55,
+      "Amp": 0.82
+    },
+    {
+      "Id": "wing_mr",
+      "File": "wing_mr.png",
+      "X": 330,
+      "Y": 92,
+      "W": 61,
+      "H": 51,
+      "PivotX": 347,
+      "PivotY": 120,
+      "Side": 1,
+      "Phase": -0.38,
+      "Amp": 0.82
+    },
+    {
+      "Id": "wing_ll",
+      "File": "wing_ll.png",
+      "X": 137,
+      "Y": 204,
+      "W": 68,
+      "H": 64,
+      "PivotX": 192,
+      "PivotY": 232,
+      "Side": -1,
+      "Phase": -1.05,
+      "Amp": 0.65
+    }
+  ]
+}

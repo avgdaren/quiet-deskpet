@@ -75,7 +75,38 @@ namespace QuietDeskPet
         public int BaseWidth = 0;
         public int BaseHeight = 0;
         public bool HasAudio = false;
+        public bool HasWings = false;
         public EmbeddedSpriteEntry[] Sprites = new EmbeddedSpriteEntry[0];
+    }
+
+    public class WingPartSpec
+    {
+        public string Id = "";
+        public string File = "";
+        public int X = 0;
+        public int Y = 0;
+        public int W = 0;
+        public int H = 0;
+        public double PivotX = 0;
+        public double PivotY = 0;
+        public int Side = -1;
+        public double Phase = 0.0;
+        public double Amp = 1.0;
+    }
+
+    public class WingRigConfig
+    {
+        public int CanvasWidth = 554;
+        public int CanvasHeight = 640;
+        public string CutoutFile = "wing_cutout.png";
+        public string[] SkipFrames = new string[0];
+        public WingPartSpec[] Wings = new WingPartSpec[0];
+    }
+
+    public class ActiveWingVisual
+    {
+        public WingPartSpec Spec;
+        public RotateTransform Rotate;
     }
 
     public class PetUserState
@@ -85,6 +116,7 @@ namespace QuietDeskPet
         public string SeatMode = "taskbar-sit";   // taskbar-sit | above-taskbar
         public bool AutoBlink = true;
         public bool AutoIdleCompanionship = true;
+        public bool WingAnimation = true;
         public bool ReducedMotion = false;
         public bool ShowClickBubble = true;
         public bool DragTilt = true;
@@ -142,6 +174,11 @@ namespace QuietDeskPet
         private int _tapIndex;
         private long _idleAnchorMs;
         private long _nextBlinkMs;
+        private long _nextSpontaneousMs;
+        private string _spontaneousFrame;
+        private long _spontaneousEndMs;
+        public string LastSpontaneousFrame;
+        public long LastSpontaneousStartMs = -1;
         private long _lastTapMs = -10000;
         private readonly List<QueueItem> _queue = new List<QueueItem>();
         private readonly Random _rng = new Random();
@@ -149,15 +186,15 @@ namespace QuietDeskPet
         private static readonly string[] IdleOrder = new[]
         {
             "doze", "sleepy", "reading", "sip", "companion",
-            "tea", "sing", "feast", "hair_tuck", "pray", "poke"
+            "tea", "sing", "bread", "feast", "hair_tuck", "pray", "poke"
         };
         private static readonly string[] TapPool = new[]
         {
-            "smile", "curious", "poke", "feast", "sing", "pray", "tea", "eclipse"
+            "smile", "curious", "bread", "poke", "feast", "sing", "pray", "tea", "eclipse"
         };
         private static readonly string[] PinnableStates = new[]
         {
-            "companion", "reading", "eclipse", "feast", "tea", "sing", "pray", "poke", "doze"
+            "companion", "reading", "eclipse", "bread", "feast", "tea", "sing", "pray", "poke", "doze"
         };
 
         public PetTimeline(long nowMs, Func<string, bool> hasFrame)
@@ -175,9 +212,10 @@ namespace QuietDeskPet
             Register("poke", "戳一戳", 2100, 90000, 92200, false);
             Register("pray", "合十祈祷", 2000, 150000, 152200, false);
             Register("hair_tuck", "挽发", 1550, 180000, 181550, false);
-            Register("feast", "炫甜点", 2300, 240000, 242500, false);
-            Register("sing", "哼歌", 2200, 300000, 302400, false);
-            Register("tea", "捧茶", 2200, 360000, 362400, false);
+            Register("bread", "啃大列巴", 5600, 0, 0, false);
+            Register("feast", "炫甜点", 2800, 240000, 243000, false);
+            Register("sing", "哼歌", 2400, 300000, 302600, false);
+            Register("tea", "捧茶", 2600, 360000, 362800, false);
             Register("eclipse", "月全食", 2600, 0, 0, false);
             Register("companion", "小憩", 0, 480000, 780000, false);
             Register("sip", "互动", 1500, 570000, 571500, false);
@@ -248,9 +286,40 @@ namespace QuietDeskPet
         {
             _idleAnchorMs = nowMs;
             _nextBlinkMs = nowMs + 6000 + _rng.Next(0, 5000);
+            _nextSpontaneousMs = nowMs + 22000 + _rng.Next(0, 23000);
+            _spontaneousFrame = null;
+            _spontaneousEndMs = 0;
             _queue.Clear();
             Pin = null;
             Edge = null;
+        }
+
+        private string PickSpontaneousFrame(out int holdMs)
+        {
+            // Weighted cozy idle snacking & mini-activities (prominent chance to pull out Dalieba!)
+            var bag = new List<string>();
+            Action<string, int> add = (name, weight) =>
+            {
+                if (!Has(name)) return;
+                for (int i = 0; i < weight; i++) bag.Add(name);
+            };
+            add("bread", 5);
+            add("feast", 2);
+            add("tea", 2);
+            add("sing", 1);
+            add("pray", 1);
+
+            if (bag.Count == 0)
+            {
+                holdMs = 0;
+                return null;
+            }
+            string pick = bag[_rng.Next(0, bag.Count)];
+            if (pick == "bread") holdMs = 5400 + _rng.Next(0, 1800);
+            else if (pick == "feast") holdMs = 4200 + _rng.Next(0, 1400);
+            else if (pick == "tea") holdMs = 4400 + _rng.Next(0, 1400);
+            else holdMs = 3400 + _rng.Next(0, 1200);
+            return pick;
         }
 
         public void PlayIfAvailable(string[] names, long nowMs)
@@ -289,14 +358,39 @@ namespace QuietDeskPet
                 foreach (var name in IdleOrder)
                 {
                     if (!Has(name)) continue;
-                    if (ReducedMotion && (name == "sip" || name == "hair_tuck" || name == "sleepy" || name == "poke" || name == "pray" || name == "feast" || name == "sing" || name == "tea")) continue;
+                    if (ReducedMotion && (name == "sip" || name == "hair_tuck" || name == "sleepy" || name == "poke" || name == "pray" || name == "feast" || name == "bread" || name == "sing" || name == "tea")) continue;
                     StateSpec s = Specs[name];
+                    if (s.IdleStartMs == 0 && s.IdleEndMs == 0) continue;
                     // If "reading" isn't in this pack, let "companion" span until sleepy/doze (1200s)
                     long effectiveEnd = s.IdleEndMs;
                     if (name == "companion" && !Has("reading")) effectiveEnd = Has("sleepy") ? 1198000 : 1200000;
                     if (elapsed >= s.IdleStartMs && (effectiveEnd == 0 || elapsed < effectiveEnd))
                     {
                         return name;
+                    }
+                }
+
+                // Spontaneous random idle snacking & cozy mini-actions (e.g. randomly munching Dalieba!)
+                if (!ReducedMotion)
+                {
+                    if (!string.IsNullOrEmpty(_spontaneousFrame) && nowMs < _spontaneousEndMs && Has(_spontaneousFrame))
+                    {
+                        return _spontaneousFrame;
+                    }
+                    if (nowMs >= _nextSpontaneousMs)
+                    {
+                        int holdMs;
+                        string pick = PickSpontaneousFrame(out holdMs);
+                        if (!string.IsNullOrEmpty(pick))
+                        {
+                            _spontaneousFrame = pick;
+                            _spontaneousEndMs = nowMs + holdMs;
+                            LastSpontaneousFrame = pick;
+                            LastSpontaneousStartMs = nowMs;
+                            _nextSpontaneousMs = _spontaneousEndMs + 34000 + _rng.Next(0, 40000);
+                            return pick;
+                        }
+                        _nextSpontaneousMs = nowMs + 45000;
                     }
                 }
             }
@@ -498,7 +592,7 @@ namespace QuietDeskPet
         {
             "idle", "blink", "smile", "drag", "landing", "wave",
             "curious", "smile_warm", "listening",
-            "poke", "pray", "feast", "sing", "tea", "eclipse",
+            "poke", "pray", "bread", "feast", "sing", "tea", "eclipse",
             "hair_tuck", "companion", "sip", "reading", "reading_unveiled", "sleepy", "doze", "waking",
             "peek_left", "peek_right"
         };
@@ -512,7 +606,18 @@ namespace QuietDeskPet
         private CharacterConfig _activePack;
 
         private readonly Dictionary<string, BitmapSource> _sprites = new Dictionary<string, BitmapSource>();
+        private readonly Dictionary<string, BitmapSource> _bodyNoWingSprites = new Dictionary<string, BitmapSource>();
         private readonly Dictionary<string, AlphaMask> _masks = new Dictionary<string, AlphaMask>();
+        private WingRigConfig _wingRig;
+        private readonly List<ActiveWingVisual> _activeWings = new List<ActiveWingVisual>();
+        private Viewbox _wingViewbox;
+        private Canvas _wingCanvas;
+        private bool _usingWingRigOnScreen;
+        private long _wingBurstStartMs = -999999;
+        private double _wingBurstDurationMs = 700.0;
+        private double _wingBurstAmp = 0.0;
+        private long _nextAutoWingFlutterMs = 4500;
+        private long _lastHandledSpontaneousMs = -1;
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private PetTimeline _timeline;
@@ -934,6 +1039,7 @@ namespace QuietDeskPet
             Title = pack.Name + " · Quiet DeskPet";
 
             _sprites.Clear();
+            _bodyNoWingSprites.Clear();
             _masks.Clear();
 
             if (pack.IsEmbedded)
@@ -955,6 +1061,8 @@ namespace QuietDeskPet
                     }
                 }
             }
+
+            LoadWingRigForPack(pack);
 
             _timeline.SetCompanionLabel(pack.CompanionLabel);
             _timeline.SetReadingLabel(pack.ReadingLabel);
@@ -1072,6 +1180,280 @@ namespace QuietDeskPet
             }
         }
 
+        public static WingRigConfig LoadWingRigConfig(CharacterConfig pack)
+        {
+            if (pack == null) return null;
+            var ser = new JavaScriptSerializer();
+            try
+            {
+                if (pack.IsEmbedded)
+                {
+                    var asm = Assembly.GetExecutingAssembly();
+                    using (var s = asm.GetManifestResourceStream("emb_wings.json"))
+                    {
+                        if (s == null) return null;
+                        using (var sr = new StreamReader(s, Encoding.UTF8))
+                        {
+                            return ser.Deserialize<WingRigConfig>(sr.ReadToEnd());
+                        }
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(pack.PackDir)) return null;
+                string cfgPath = Path.Combine(Path.Combine(pack.PackDir, "wings"), "wings.json");
+                if (!File.Exists(cfgPath)) return null;
+                return ser.Deserialize<WingRigConfig>(File.ReadAllText(cfgPath, Encoding.UTF8));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static BitmapSource LoadWingImage(CharacterConfig pack, string relFile, string embResName)
+        {
+            if (pack == null) return null;
+            if (pack.IsEmbedded)
+            {
+                return LoadBitmapFromResource(Assembly.GetExecutingAssembly(), embResName);
+            }
+            if (string.IsNullOrWhiteSpace(pack.PackDir) || string.IsNullOrWhiteSpace(relFile)) return null;
+            string full = Path.Combine(Path.Combine(pack.PackDir, "wings"), relFile);
+            if (!File.Exists(full)) return null;
+            try
+            {
+                var bmp = new BitmapImage();
+                using (var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = fs;
+                    bmp.EndInit();
+                }
+                bmp.Freeze();
+                return bmp;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static byte[] ExtractLumaMaskBytes(BitmapSource bmp, out int w, out int h)
+        {
+            w = 0;
+            h = 0;
+            if (bmp == null) return null;
+            try
+            {
+                var fmt = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+                w = fmt.PixelWidth;
+                h = fmt.PixelHeight;
+                byte[] px = new byte[w * 4 * h];
+                fmt.CopyPixels(px, w * 4, 0);
+                byte[] mask = new byte[w * h];
+                for (int i = 0; i < mask.Length; i++)
+                {
+                    // Cutout mask PNG is grayscale L -> R/G/B carry 255 where static wings should be erased
+                    mask[i] = px[i * 4 + 2];
+                }
+                return mask;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static BitmapSource ApplyCutoutToSprite(BitmapSource src, byte[] cutMask, int mw, int mh)
+        {
+            if (src == null || cutMask == null) return null;
+            try
+            {
+                var fmt = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+                int w = fmt.PixelWidth;
+                int h = fmt.PixelHeight;
+                if (w != mw || h != mh) return null;
+                int stride = w * 4;
+                byte[] px = new byte[stride * h];
+                fmt.CopyPixels(px, stride, 0);
+                for (int i = 0; i < cutMask.Length; i++)
+                {
+                    if (cutMask[i] >= 128)
+                    {
+                        int off = i * 4;
+                        px[off] = 0;
+                        px[off + 1] = 0;
+                        px[off + 2] = 0;
+                        px[off + 3] = 0;
+                    }
+                }
+                var wb = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, px, stride);
+                wb.Freeze();
+                return wb;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private void LoadWingRigForPack(CharacterConfig pack)
+        {
+            _wingRig = null;
+            _activeWings.Clear();
+            _bodyNoWingSprites.Clear();
+            if (_wingCanvas != null) _wingCanvas.Children.Clear();
+            if (_wingViewbox != null) _wingViewbox.Visibility = Visibility.Collapsed;
+
+            var rig = LoadWingRigConfig(pack);
+            if (rig == null || rig.Wings == null || rig.Wings.Length == 0) return;
+
+            var cutBmp = LoadWingImage(pack, rig.CutoutFile, "emb_wing_cutout.png");
+            int mw, mh;
+            byte[] cutMask = ExtractLumaMaskBytes(cutBmp, out mw, out mh);
+            if (cutMask == null || mw <= 0 || mh <= 0) return;
+
+            var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (rig.SkipFrames != null)
+            {
+                foreach (var sf in rig.SkipFrames)
+                {
+                    if (!string.IsNullOrWhiteSpace(sf)) skip.Add(sf.Trim());
+                }
+            }
+
+            if (_wingCanvas != null)
+            {
+                _wingCanvas.Width = rig.CanvasWidth > 0 ? rig.CanvasWidth : mw;
+                _wingCanvas.Height = rig.CanvasHeight > 0 ? rig.CanvasHeight : mh;
+
+                foreach (var ws in rig.Wings)
+                {
+                    if (ws == null || string.IsNullOrWhiteSpace(ws.Id)) continue;
+                    var wBmp = LoadWingImage(pack, ws.File, "emb_wing_" + ws.Id + ".png");
+                    if (wBmp == null) continue;
+
+                    var rot = new RotateTransform(0.0, ws.PivotX - ws.X, ws.PivotY - ws.Y);
+                    var img = new System.Windows.Controls.Image
+                    {
+                        Source = wBmp,
+                        Width = ws.W > 0 ? ws.W : wBmp.PixelWidth,
+                        Height = ws.H > 0 ? ws.H : wBmp.PixelHeight,
+                        Stretch = Stretch.Fill,
+                        IsHitTestVisible = false,
+                        RenderTransform = rot
+                    };
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    Canvas.SetLeft(img, ws.X);
+                    Canvas.SetTop(img, ws.Y);
+                    _wingCanvas.Children.Add(img);
+                    _activeWings.Add(new ActiveWingVisual { Spec = ws, Rotate = rot });
+                }
+            }
+
+            if (_activeWings.Count == 0) return;
+
+            foreach (var kv in _sprites)
+            {
+                if (skip.Contains(kv.Key)) continue;
+                var cutBody = ApplyCutoutToSprite(kv.Value, cutMask, mw, mh);
+                if (cutBody != null) _bodyNoWingSprites[kv.Key] = cutBody;
+            }
+
+            _wingRig = rig;
+            _nextAutoWingFlutterMs = NowMs() + 4000 + _rng.Next(0, 4500);
+        }
+
+        private bool ShouldUseWingRig(string visualKey, bool isPeekState)
+        {
+            return _wingRig != null &&
+                   _activeWings.Count > 0 &&
+                   _state.WingAnimation &&
+                   !_state.ReducedMotion &&
+                   !isPeekState &&
+                   !string.IsNullOrEmpty(visualKey) &&
+                   _bodyNoWingSprites.ContainsKey(visualKey);
+        }
+
+        private void TriggerWingBurst(double ampDeg, double durationMs)
+        {
+            if (_activeWings.Count == 0 || !_state.WingAnimation || _state.ReducedMotion) return;
+            _wingBurstStartMs = NowMs();
+            _wingBurstAmp = ampDeg;
+            _wingBurstDurationMs = durationMs;
+        }
+
+        private void UpdateWingAnimation()
+        {
+            if (_wingViewbox == null || _activeWings.Count == 0) return;
+            if (!_usingWingRigOnScreen || _state.HiddenToTray || !IsVisible || _state.ReducedMotion || !_state.WingAnimation)
+            {
+                return;
+            }
+
+            long now = NowMs();
+            double t = now / 1000.0;
+
+            // Occasional spontaneous angelic feather-ruffle while sitting quietly!
+            if (!_isDragging && now >= _nextAutoWingFlutterMs && _renderedState != "doze")
+            {
+                if (now - _wingBurstStartMs > _wingBurstDurationMs + 1200)
+                {
+                    TriggerWingBurst(7.8, 760.0);
+                }
+                _nextAutoWingFlutterMs = now + 7200 + _rng.Next(0, 6200);
+            }
+
+            double burst = 0.0;
+            double burstElapsed = now - _wingBurstStartMs;
+            if (burstElapsed >= 0 && burstElapsed < _wingBurstDurationMs && _wingBurstDurationMs > 1.0)
+            {
+                double u = burstElapsed / _wingBurstDurationMs;
+                // Smooth damped double-flap (up -> light dip -> smaller up -> rest)
+                burst = _wingBurstAmp * Math.Exp(-2.6 * u) * Math.Sin(u * Math.PI * 3.5);
+            }
+
+            for (int i = 0; i < _activeWings.Count; i++)
+            {
+                var aw = _activeWings[i];
+                double ph = aw.Spec.Phase;
+                double baseLift;
+
+                if (_isDragging)
+                {
+                    // Cute startled rapid mid-air flutter while held up!
+                    baseLift = 2.8 + 6.8 * Math.Sin(t * Math.PI * 5.2 + ph);
+                }
+                else if (_renderedState == "sing" || _isMusicPlaying)
+                {
+                    // Graceful lyrical swaying flap to the lullaby!
+                    baseLift = 1.6 + 5.2 * Math.Sin(t * Math.PI * 1.32 + ph) + 1.2 * Math.Sin(t * Math.PI * 2.64 + ph);
+                }
+                else if (_renderedState == "bread" || _renderedState == "feast")
+                {
+                    // Happy rhythmic snacking wiggle!
+                    baseLift = 2.2 + 4.4 * Math.Sin(t * Math.PI * 1.85 + ph);
+                }
+                else if (_renderedState == "doze")
+                {
+                    // Sleepy gentle droop
+                    baseLift = -3.0 + 1.1 * Math.Sin(t * Math.PI * 0.42 + ph);
+                }
+                else
+                {
+                    // Serene angelic breathing float
+                    baseLift = 0.8 + 3.4 * Math.Sin(t * Math.PI * 0.58 + ph);
+                }
+
+                double liftDeg = baseLift + burst;
+                if (liftDeg > 11.2) liftDeg = 11.2;
+                if (liftDeg < -8.2) liftDeg = -8.2;
+
+                // Left wing (Side=-1): +WPF angle rotates clockwise = lifts UP; Right wing (Side=+1): -WPF angle lifts UP
+                aw.Rotate.Angle = -aw.Spec.Side * liftDeg * aw.Spec.Amp;
+            }
+        }
+
         private void BuildVisualTree()
         {
             _rootGrid = new Grid { Background = null };
@@ -1120,8 +1502,25 @@ namespace QuietDeskPet
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, BubbleHeadroom, 0, 0),
+                ClipToBounds = false,
                 RenderTransformOrigin = new System.Windows.Point(0.5, 0.74),
                 RenderTransform = tg
+            };
+
+            _wingCanvas = new Canvas
+            {
+                Width = 554,
+                Height = 640,
+                ClipToBounds = false,
+                IsHitTestVisible = false
+            };
+            _wingViewbox = new Viewbox
+            {
+                Stretch = Stretch.Uniform,
+                IsHitTestVisible = false,
+                ClipToBounds = false,
+                Visibility = Visibility.Collapsed,
+                Child = _wingCanvas
             };
 
             _spritePrevImage = new System.Windows.Controls.Image
@@ -1147,6 +1546,7 @@ namespace QuietDeskPet
             _spriteImage.MouseRightButtonUp += OnSpriteMouseRightButtonUp;
             _spriteImage.LostMouseCapture += OnSpriteLostMouseCapture;
 
+            _spriteContainer.Children.Add(_wingViewbox);
             _spriteContainer.Children.Add(_spritePrevImage);
             _spriteContainer.Children.Add(_spriteImage);
             _rootGrid.Children.Add(_spriteContainer);
@@ -1155,11 +1555,12 @@ namespace QuietDeskPet
 
         private void SetupTimers()
         {
-            _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
             _tickTimer.Tick += (s, e) =>
             {
                 RenderIfChanged();
                 UpdateIdleBreath();
+                UpdateWingAnimation();
             };
             _tickTimer.Start();
 
@@ -1215,20 +1616,55 @@ namespace QuietDeskPet
 
             string prev = _renderedState;
             BitmapSource prevBmp = _spriteImage.Source as BitmapSource;
+            bool prevUsedWings = _usingWingRigOnScreen;
             _renderedState = visualKey;
-
-            BitmapSource bmp;
-            if (!_sprites.TryGetValue(visualKey, out bmp)) _sprites.TryGetValue("idle", out bmp);
-
-            AlphaMask mask;
-            if (!_masks.TryGetValue(visualKey, out mask)) _masks.TryGetValue("idle", out mask);
-            _currentMask = mask;
 
             bool enteringPeek = (active == "peek_left" || active == "peek_right");
             bool leavingPeek = (prev == "peek_left" || prev == "peek_right");
             bool isBlink = (active == "blink" || prev == "blink");
 
+            bool useWings = ShouldUseWingRig(visualKey, enteringPeek);
+            _usingWingRigOnScreen = useWings;
+            if (_wingViewbox != null)
+            {
+                _wingViewbox.Visibility = useWings ? Visibility.Visible : Visibility.Collapsed;
+            }
+
+            BitmapSource bmp = null;
+            if (useWings) _bodyNoWingSprites.TryGetValue(visualKey, out bmp);
+            if (bmp == null && !_sprites.TryGetValue(visualKey, out bmp)) _sprites.TryGetValue("idle", out bmp);
+
+            AlphaMask mask;
+            if (!_masks.TryGetValue(visualKey, out mask)) _masks.TryGetValue("idle", out mask);
+            _currentMask = mask;
+
             if (bmp != null) _spriteImage.Source = bmp;
+
+            if (useWings && !isBlink && !enteringPeek)
+            {
+                if (active == "bread" || active == "feast" || active == "wave" || active == "smile" || active == "curious")
+                {
+                    TriggerWingBurst(9.5, 760.0);
+                }
+                else if (active == "reading" || active == "pray" || active == "tea")
+                {
+                    TriggerWingBurst(6.5, 680.0);
+                }
+            }
+
+            // Gentle optional whisper when she spontaneously pulls out Dalieba or tea while idling!
+            if (_timeline.LastSpontaneousStartMs > 0 &&
+                _timeline.LastSpontaneousStartMs != _lastHandledSpontaneousMs &&
+                _timeline.LastSpontaneousFrame == active &&
+                !_isFullscreenDimmed && !_isCurrentlyPeeking)
+            {
+                _lastHandledSpontaneousMs = _timeline.LastSpontaneousStartMs;
+                if (active == "bread" || active == "feast")
+                {
+                    string sLine = PickActivityLine("idle_" + active);
+                    if (!string.IsNullOrEmpty(sLine)) ShowQuietBubble(sLine);
+                }
+            }
 
             if (enteringPeek || leavingPeek)
             {
@@ -1238,7 +1674,7 @@ namespace QuietDeskPet
                 _spriteImage.Opacity = 1.0;
                 ApplyViewportForState(active, true);
             }
-            else if (!_state.ReducedMotion && !_isDragging && prevBmp != null && bmp != null && !isBlink && !string.IsNullOrEmpty(prev))
+            else if (!_state.ReducedMotion && !_isDragging && prevBmp != null && bmp != null && !isBlink && !string.IsNullOrEmpty(prev) && prevUsedWings == useWings)
             {
                 // Smooth 135ms cross-fade + gentle squash-and-stretch settle anchored at seat!
                 _spritePrevImage.Source = prevBmp;
@@ -1303,6 +1739,11 @@ namespace QuietDeskPet
             _spriteContainer.Width = _spriteWidth;
             _spriteContainer.Height = _spriteHeight;
             _spriteContainer.RenderTransformOrigin = new System.Windows.Point(0.5, isPeek ? 0.5 : SeatYRatio());
+            if (_wingViewbox != null)
+            {
+                _wingViewbox.Width = _spriteWidth;
+                _wingViewbox.Height = _spriteHeight;
+            }
             _spritePrevImage.Width = _spriteWidth;
             _spritePrevImage.Height = _spriteHeight;
             _spriteImage.Width = _spriteWidth;
@@ -1669,7 +2110,7 @@ namespace QuietDeskPet
                 pinMenu.DropDownItems.Add(sub);
             };
             addPin("静坐（恢复自动陪伴）", "idle");
-            foreach (var pKey in new[] { "companion", "reading", "eclipse", "feast", "poke", "tea", "sing", "pray", "doze" })
+            foreach (var pKey in new[] { "companion", "reading", "eclipse", "bread", "feast", "poke", "tea", "sing", "pray", "doze" })
             {
                 if (HasFrame(pKey)) addPin("固定" + _timeline.Specs[pKey].Label, pKey);
             }
@@ -1803,9 +2244,28 @@ namespace QuietDeskPet
                 SyncTimelineFlags();
                 if (_state.ReducedMotion) _spriteTilt.Angle = 0;
                 SaveUserState();
+                _renderedState = "";
                 RenderIfChanged();
             }));
             menu.Items.Add(itemReduced);
+
+            if (_activeWings.Count > 0)
+            {
+                var itemWings = new WinForms.ToolStripMenuItem("翅膀动态效果")
+                {
+                    Checked = _state.WingAnimation,
+                    Enabled = !_state.ReducedMotion
+                };
+                itemWings.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _state.WingAnimation = !_state.WingAnimation;
+                    SaveUserState();
+                    _renderedState = "";
+                    RenderIfChanged();
+                    if (_state.WingAnimation && !_state.ReducedMotion) TriggerWingBurst(10.0, 760.0);
+                }));
+                menu.Items.Add(itemWings);
+            }
 
             var itemBubble = new WinForms.ToolStripMenuItem("点击轻语气泡（仅点击时出现）") { Checked = _state.ShowClickBubble };
             itemBubble.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
@@ -2190,6 +2650,7 @@ namespace QuietDeskPet
 
                 string beforeTap = _timeline.Active(NowMs());
                 string afterTap = _timeline.HandleEvent("tap", NowMs(), null);
+                TriggerWingBurst(10.2, 740.0);
                 if (afterTap == "sing" && _state.MusicEnabled && HasSingAudio())
                 {
                     StartSingWithMusic(true);
@@ -2917,11 +3378,12 @@ namespace QuietDeskPet
 
                 if (cat == "game")
                 {
-                    TriggerActivityReaction("game", new[] { "curious", "feast", "smile" }, now);
+                    TriggerActivityReaction("game", new[] { "curious", "bread", "feast", "smile" }, now);
                 }
                 else if (cat == "video")
                 {
-                    TriggerActivityReaction("video", new[] { "feast", "tea", "smile" }, now);
+                    bool pickBread = HasFrame("bread") && (_rng.Next(0, 2) == 0);
+                    TriggerActivityReaction("video", pickBread ? new[] { "bread", "feast", "tea" } : new[] { "feast", "bread", "tea" }, now);
                 }
                 else if (cat == "work")
                 {
@@ -2976,6 +3438,8 @@ namespace QuietDeskPet
                 case "work_long": return "忙了这么久，先喝口热茶歇一会儿吧。";
                 case "music": return "这首歌听起来很安宁呢…";
                 case "late_night": return "夜深啦，记得早点休息哦。";
+                case "idle_bread": return "唔…有点饿了，偷偷啃一口大列巴。";
+                case "idle_feast": return "唔姆…先吃块小曲奇歇一会儿。";
                 default: return null;
             }
         }
@@ -3176,6 +3640,11 @@ namespace QuietDeskPet
                     if (!string.IsNullOrEmpty(audioPath) && File.Exists(audioPath))
                     {
                         lines.Add("AUDIO | " + p.Id + "/embedded_sing.mp3 -> " + new FileInfo(audioPath).Length + " bytes");
+                    }
+                    var wRig = PetWindow.LoadWingRigConfig(p);
+                    if (wRig != null && wRig.Wings != null && wRig.Wings.Length > 0)
+                    {
+                        lines.Add("WINGS | " + p.Id + " -> " + wRig.Wings.Length + " animated parts");
                     }
                 }
                 else

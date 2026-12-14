@@ -177,12 +177,49 @@ def main():
                 res_flags.append(f"/resource:{mp3_tmp},emb_audio_sing.mp3")
                 has_audio = True
 
+        # 3.5) Layered Animated Wings (optional: characters/<id>/wings/wings.json)
+        has_wings = False
+        wings_dir = os.path.join(pack_dir, "wings")
+        wings_cfg_path = os.path.join(wings_dir, "wings.json")
+        if os.path.exists(wings_cfg_path):
+            with open(wings_cfg_path, "r", encoding="utf-8") as wf:
+                wcfg = json.load(wf)
+            wcfg_tmp = os.path.join(tmp, "emb_wings.json")
+            shutil.copy2(wings_cfg_path, wcfg_tmp)
+            res_flags.append(f"/resource:{wcfg_tmp},emb_wings.json")
+
+            cut_file = wcfg.get("CutoutFile", "wing_cutout.png")
+            cut_src = os.path.join(wings_dir, cut_file)
+            wings_kb = os.path.getsize(wcfg_tmp) / 1024.0
+            if os.path.exists(cut_src):
+                cut_tmp = os.path.join(tmp, "emb_wing_cutout.png")
+                shutil.copy2(cut_src, cut_tmp)
+                res_flags.append(f"/resource:{cut_tmp},emb_wing_cutout.png")
+                wings_kb += os.path.getsize(cut_tmp) / 1024.0
+
+            w_count = 0
+            for ws in wcfg.get("Wings", []):
+                wid = ws.get("Id", "")
+                wfile = ws.get("File", "")
+                wsrc = os.path.join(wings_dir, wfile)
+                if wid and os.path.exists(wsrc):
+                    res_name = f"emb_wing_{wid}.png"
+                    wtmp = os.path.join(tmp, res_name)
+                    shutil.copy2(wsrc, wtmp)
+                    res_flags.append(f"/resource:{wtmp},{res_name}")
+                    wings_kb += os.path.getsize(wtmp) / 1024.0
+                    w_count += 1
+            if w_count > 0:
+                has_wings = True
+                print(f"WINGS | {w_count} animated parts + cutout -> {wings_kb:.1f} KB")
+
         # 4) Manifest JSON
         manifest = {
             "Id": args.id,
             "BaseWidth": base_w,
             "BaseHeight": base_h,
             "HasAudio": has_audio,
+            "HasWings": has_wings,
             "Sprites": manifest_sprites
         }
         man_tmp = os.path.join(tmp, "emb_manifest.json")
@@ -237,26 +274,29 @@ def main():
 
     # 7) Write concise friendly usage card next to EXE
     guide = """==========================================
-  哥伦比娅 · 桌面陪伴桌宠（v1.1 单文件版）
+  哥伦比娅 · 桌面陪伴桌宠（v1.1.1 单文件版）
 ==========================================
 
 【一秒启动】
   直接双击「哥伦比娅桌宠.exe」即可运行，无需安装，零依赖，也不会在桌面乱建配置文件夹！
   ※ 首次运行如 Windows 弹出蓝色安全提示，点「更多信息 → 仍要运行」即可。
 
-【v1.1 新特性与玩法】
-  1. 左键单击她：顺次轮换 7 种互动动作（轻笑 / 好奇 / 茶歇炫曲奇 / 月下哼歌 /
+【v1.1.1 特色与玩法】
+  1. 灵动翅膀动画：头顶 5 片羽翼会随呼吸轻颤、不时轻扑，点击/吃东西会开心轻扇，
+     唱歌时随旋律摇曳，拎起来拖拽还会慌张扑腾！（右键「翅膀动态效果」可随时开关）
+  2. 闲置随机摸鱼 & 啃大列巴：静坐发呆时她会不定时随机掏出大列巴嘎吱啃起来，
+     或者偷偷吃曲奇、捧热茶、轻轻哼歌；久置还会自动切「抱努昂诺塔 → 抱木偶玩偶 → 打盹」。
+  3. 左键单击她：顺次轮换 8 种互动动作（轻笑 / 好奇 / 啃大列巴 / 茶歇炫曲奇 / 月下哼歌 /
      合十祈祷 / 茶歇红茶 / 绯红月全食）并弹出官方中文轻语气泡；动作间带柔和过渡与微弹衔接。
-  2. 听她唱歌：点到「月下哼歌」或右键「♪ 唱一首歌《新月的摇篮曲》」就会边哼边唱；
+  4. 听她唱歌：点到「月下哼歌」或右键「♪ 唱一首歌《新月的摇篮曲》」就会边哼边唱；
      再点她一下或右键可随时暂停；右键「歌声设置」可调音量（默认 45% 柔和音量）和单曲循环。
-  3. 快速双击她：直接触发「绯红月全食」彩蛋。
-  4. 抱木偶玩偶双睁眼样式：右键「抱木偶睁眼样式」可一键切换「戴眼罩睁眼」或「摘眼罩偷偷睁眼」！
-  5. 贴边半探头（已优化触发）：按住拖向屏幕最左/最右外侧边缘，看到「松手收至左侧/右侧探头」
+  5. 快速双击她：直接触发「绯红月全食」彩蛋。
+  6. 抱木偶玩偶双睁眼样式：右键「抱木偶睁眼样式」可一键切换「戴眼罩睁眼」或「摘眼罩大眼偷瞄」！
+  7. 贴边半探头：按住拖向屏幕最左/最右外侧边缘，看到「松手收至左侧/右侧探头」
      气泡提示时松手即自动贴边探头（轻点探头恢复原位）；支持多屏跨屏拖拽，拖近任务栏自动坐稳。
-  6. 纯本地活动感知（不联网、不截屏）：自动识别你在玩游戏 / 看视频 / 写文档写代码 / 听歌 / 深夜未睡，
+  8. 纯本地活动感知（不联网、不截屏）：自动识别你在玩游戏 / 看视频 / 写文档写代码 / 听歌 / 深夜未睡，
      悄悄切动作陪你（全屏游戏/视频自动半透明回避不挡视野）；右键「活动感知（纯本地）」可查看或随时关闭。
-  7. 闲置陪伴 & 微眨眼：静坐时自带轻缓呼吸感与随机微颤睫毛，闲置自动切「抱努昂诺塔 → 抱木偶玩偶 → 打盹」。
-  8. 一键收起/找回：全局快捷键 Ctrl + Alt + H，或单击右下角托盘哥伦比娅小图标。
+  9. 一键收起/找回：全局快捷键 Ctrl + Alt + H，或单击右下角托盘哥伦比娅小图标。
 
 【免责声明】
   非盈利同人测试演示，角色与配乐版权归米哈游 / HoYoverse / HOYO-MiX 所有。
