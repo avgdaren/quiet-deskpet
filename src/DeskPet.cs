@@ -379,8 +379,8 @@ namespace QuietDeskPet
 
     public class PetWindow : Window
     {
-        private const double BubbleHeadroom = 42.0;
-        private const double MinWindowWidth = 212.0;
+        private const double BubbleHeadroom = 74.0;
+        private const double MinWindowWidth = 240.0;
         private const double DragThreshold = 5.0;
         private const double DockEdgeThreshold = 8.0;
         private const double TaskbarSnapThreshold = 24.0;
@@ -732,9 +732,10 @@ namespace QuietDeskPet
             _bubbleBorder = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(6, 4, 6, 0),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(6, 0, 6, _spriteHeight + 6),
                 Padding = new Thickness(11, 5, 11, 5),
+                MaxWidth = 224,
                 CornerRadius = new CornerRadius(12),
                 BorderThickness = new Thickness(1),
                 Opacity = 0.0,
@@ -750,7 +751,9 @@ namespace QuietDeskPet
             };
             _bubbleText = new TextBlock
             {
-                FontSize = 12,
+                FontSize = 11.5,
+                LineHeight = 16,
+                TextWrapping = TextWrapping.Wrap,
                 FontFamily = new System.Windows.Media.FontFamily("Microsoft YaHei UI"),
                 TextAlignment = TextAlignment.Center
             };
@@ -787,7 +790,7 @@ namespace QuietDeskPet
             _tickTimer.Tick += (s, e) => RenderIfChanged();
             _tickTimer.Start();
 
-            _bubbleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2200) };
+            _bubbleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3600) };
             _bubbleTimer.Tick += (s, e) =>
             {
                 _bubbleTimer.Stop();
@@ -846,6 +849,7 @@ namespace QuietDeskPet
 
             _spriteImage.Width = _spriteWidth;
             _spriteImage.Height = _spriteHeight;
+            _bubbleBorder.Margin = new Thickness(6, 0, 6, _spriteHeight + 4);
 
             if (!adjustPosition || !IsLoaded) return;
 
