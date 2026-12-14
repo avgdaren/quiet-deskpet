@@ -252,7 +252,7 @@ def main():
     ap.add_argument("--input", required=True, help="Folder containing raw sprites (idle.png, smile.png, ...)")
     ap.add_argument("--out-root", default=r"E:\google\quiet-deskpet\characters", help="Target characters/ root")
     ap.add_argument("--bg", choices=["auto", "green", "flood"], default="auto", help="Background keying mode")
-    ap.add_argument("--target-h", type=int, default=1280, help="Target output canvas height (default 1280)")
+    ap.add_argument("--target-h", type=int, default=640, help="Target output canvas height (default 640, 2.2x-3.3x supersampled)")
     ap.add_argument("--seat-ratio", type=float, default=0.74, help="Seat anchor Y ratio within tight silhouette (0.0-1.0)")
     ap.add_argument("--no-tight", action="store_true", help="Disable union-bbox tight vertical fill (legacy 1086x1448)")
     ap.add_argument("--clean", action="store_true", help="Remove stale PNGs in sprites/ not present in --input")

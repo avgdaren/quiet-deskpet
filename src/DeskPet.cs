@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -52,6 +53,28 @@ namespace QuietDeskPet
         public string PackDir;
         [ScriptIgnore]
         public string SpriteDir;
+        [ScriptIgnore]
+        public bool IsEmbedded;
+    }
+
+    public class EmbeddedSpriteEntry
+    {
+        public string Name = "";
+        public string Kind = "full";   // full | patch
+        public string Res = "";
+        public int X = 0;
+        public int Y = 0;
+        public int W = 0;
+        public int H = 0;
+    }
+
+    public class EmbeddedManifest
+    {
+        public string Id = "";
+        public int BaseWidth = 0;
+        public int BaseHeight = 0;
+        public bool HasAudio = false;
+        public EmbeddedSpriteEntry[] Sprites = new EmbeddedSpriteEntry[0];
     }
 
     public class PetUserState
@@ -461,7 +484,7 @@ namespace QuietDeskPet
         private List<CharacterConfig> _packs = new List<CharacterConfig>();
         private CharacterConfig _activePack;
 
-        private readonly Dictionary<string, BitmapImage> _sprites = new Dictionary<string, BitmapImage>();
+        private readonly Dictionary<string, BitmapSource> _sprites = new Dictionary<string, BitmapSource>();
         private readonly Dictionary<string, AlphaMask> _masks = new Dictionary<string, AlphaMask>();
 
         private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -512,7 +535,17 @@ namespace QuietDeskPet
         {
             _appDir = appDir;
             _charactersRoot = Path.Combine(_appDir, "characters");
-            _statePath = Path.Combine(_appDir, "pet_state.json");
+            if (Directory.Exists(_charactersRoot))
+            {
+                _statePath = Path.Combine(_appDir, "pet_state.json");
+            }
+            else
+            {
+                string localDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "QuietDeskPet");
+                _statePath = Path.Combine(localDir, "pet_state.json");
+            }
             _state = LoadUserState();
 
             _timeline = new PetTimeline(NowMs(), HasFrame);
@@ -526,6 +559,7 @@ namespace QuietDeskPet
             ShowInTaskbar = false;
             Topmost = _state.Topmost;
             Opacity = ClampOpacity(_state.Opacity);
+            TryApplyWindowIcon();
 
             BuildVisualTree();
             DiscoverCharacterPacks();
@@ -581,46 +615,244 @@ namespace QuietDeskPet
         public static List<CharacterConfig> ScanCharacterPacks(string charactersRoot)
         {
             var result = new List<CharacterConfig>();
-            if (!Directory.Exists(charactersRoot)) return result;
-
             var ser = new JavaScriptSerializer();
-            foreach (var dir in Directory.GetDirectories(charactersRoot))
+            if (Directory.Exists(charactersRoot))
             {
-                string cfgPath = Path.Combine(dir, "character.json");
-                string spriteDir = Path.Combine(dir, "sprites");
-                if (!Directory.Exists(spriteDir)) continue;
-                if (!File.Exists(Path.Combine(spriteDir, "idle.png"))) continue;
-
-                CharacterConfig cfg = null;
-                if (File.Exists(cfgPath))
+                foreach (var dir in Directory.GetDirectories(charactersRoot))
                 {
-                    try
+                    string cfgPath = Path.Combine(dir, "character.json");
+                    string spriteDir = Path.Combine(dir, "sprites");
+                    if (!Directory.Exists(spriteDir)) continue;
+                    if (!File.Exists(Path.Combine(spriteDir, "idle.png"))) continue;
+
+                    CharacterConfig cfg = null;
+                    if (File.Exists(cfgPath))
                     {
-                        string json = File.ReadAllText(cfgPath, Encoding.UTF8);
-                        cfg = ser.Deserialize<CharacterConfig>(json);
+                        try
+                        {
+                            string json = File.ReadAllText(cfgPath, Encoding.UTF8);
+                            cfg = ser.Deserialize<CharacterConfig>(json);
+                        }
+                        catch { }
                     }
-                    catch { }
+                    cfg = NormalizeCharacterConfig(cfg, Path.GetFileName(dir));
+                    cfg.PackDir = dir;
+                    cfg.SpriteDir = spriteDir;
+                    result.Add(cfg);
                 }
-                if (cfg == null) cfg = new CharacterConfig();
-                if (string.IsNullOrWhiteSpace(cfg.Id)) cfg.Id = Path.GetFileName(dir);
-                if (string.IsNullOrWhiteSpace(cfg.Name)) cfg.Name = cfg.Id;
-                if (cfg.CanvasWidth <= 0) cfg.CanvasWidth = 1086;
-                if (cfg.CanvasHeight <= 0) cfg.CanvasHeight = 1448;
-                if (cfg.DefaultHeight < 96) cfg.DefaultHeight = 192;
-                if (cfg.PeekHeight < 64) cfg.PeekHeight = 112;
-                if (cfg.SeatAnchorX <= 0) cfg.SeatAnchorX = cfg.CanvasWidth * 0.5;
-                if (cfg.SeatAnchorY <= 0) cfg.SeatAnchorY = cfg.CanvasHeight * 0.75;
-                if (cfg.QuietLines == null || cfg.QuietLines.Length == 0)
-                {
-                    cfg.QuietLines = new[] { "嗯，我在。" };
-                }
-
-                cfg.PackDir = dir;
-                cfg.SpriteDir = spriteDir;
-                result.Add(cfg);
+            }
+            if (result.Count == 0)
+            {
+                var emb = LoadEmbeddedPackConfig();
+                if (emb != null) result.Add(emb);
             }
             result.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
             return result;
+        }
+
+        private static CharacterConfig NormalizeCharacterConfig(CharacterConfig cfg, string fallbackId)
+        {
+            if (cfg == null) cfg = new CharacterConfig();
+            if (string.IsNullOrWhiteSpace(cfg.Id)) cfg.Id = fallbackId;
+            if (string.IsNullOrWhiteSpace(cfg.Name)) cfg.Name = cfg.Id;
+            if (cfg.CanvasWidth <= 0) cfg.CanvasWidth = 1086;
+            if (cfg.CanvasHeight <= 0) cfg.CanvasHeight = 1448;
+            if (cfg.DefaultHeight < 96) cfg.DefaultHeight = 192;
+            if (cfg.PeekHeight < 64) cfg.PeekHeight = 112;
+            if (cfg.SeatAnchorX <= 0) cfg.SeatAnchorX = cfg.CanvasWidth * 0.5;
+            if (cfg.SeatAnchorY <= 0) cfg.SeatAnchorY = cfg.CanvasHeight * 0.75;
+            if (cfg.QuietLines == null || cfg.QuietLines.Length == 0)
+            {
+                cfg.QuietLines = new[] { "嗯，我在。" };
+            }
+            return cfg;
+        }
+
+        public static EmbeddedManifest LoadEmbeddedManifest()
+        {
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var s = asm.GetManifestResourceStream("emb_manifest.json"))
+                {
+                    if (s == null) return null;
+                    using (var sr = new StreamReader(s, Encoding.UTF8))
+                    {
+                        var ser = new JavaScriptSerializer();
+                        return ser.Deserialize<EmbeddedManifest>(sr.ReadToEnd());
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static CharacterConfig LoadEmbeddedPackConfig()
+        {
+            var manifest = LoadEmbeddedManifest();
+            if (manifest == null) return null;
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                CharacterConfig cfg = null;
+                using (var s = asm.GetManifestResourceStream("emb_character.json"))
+                {
+                    if (s != null)
+                    {
+                        using (var sr = new StreamReader(s, Encoding.UTF8))
+                        {
+                            var ser = new JavaScriptSerializer();
+                            cfg = ser.Deserialize<CharacterConfig>(sr.ReadToEnd());
+                        }
+                    }
+                }
+                cfg = NormalizeCharacterConfig(cfg, string.IsNullOrWhiteSpace(manifest.Id) ? "embedded" : manifest.Id);
+                cfg.IsEmbedded = true;
+                cfg.PackDir = "";
+                cfg.SpriteDir = "";
+                return cfg;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static void LoadEmbeddedSprites(Dictionary<string, BitmapSource> outSprites, Dictionary<string, AlphaMask> outMasks)
+        {
+            var manifest = LoadEmbeddedManifest();
+            if (manifest == null || manifest.Sprites == null) return;
+            var asm = Assembly.GetExecutingAssembly();
+
+            byte[] idleBgra = null;
+            int baseW = manifest.BaseWidth;
+            int baseH = manifest.BaseHeight;
+
+            // Load idle first so delta patches can composite onto it bit-for-bit
+            foreach (var entry in manifest.Sprites)
+            {
+                if (entry.Name != "idle") continue;
+                var bmp = LoadBitmapFromResource(asm, entry.Res);
+                if (bmp != null)
+                {
+                    outSprites["idle"] = bmp;
+                    var fmt = new FormatConvertedBitmap(bmp, PixelFormats.Bgra32, null, 0);
+                    baseW = fmt.PixelWidth;
+                    baseH = fmt.PixelHeight;
+                    idleBgra = new byte[baseW * 4 * baseH];
+                    fmt.CopyPixels(idleBgra, baseW * 4, 0);
+                    if (outMasks != null) outMasks["idle"] = BuildAlphaMaskFromBgra(idleBgra, baseW, baseH);
+                }
+                break;
+            }
+
+            foreach (var entry in manifest.Sprites)
+            {
+                if (entry.Name == "idle" || string.IsNullOrWhiteSpace(entry.Res)) continue;
+                if (string.Equals(entry.Kind, "patch", StringComparison.OrdinalIgnoreCase) && idleBgra != null)
+                {
+                    var patchBmp = LoadBitmapFromResource(asm, entry.Res);
+                    if (patchBmp == null) continue;
+                    var pFmt = new FormatConvertedBitmap(patchBmp, PixelFormats.Bgra32, null, 0);
+                    int pw = pFmt.PixelWidth;
+                    int ph = pFmt.PixelHeight;
+                    int pStride = pw * 4;
+                    byte[] pBytes = new byte[pStride * ph];
+                    pFmt.CopyPixels(pBytes, pStride, 0);
+
+                    int bStride = baseW * 4;
+                    byte[] composed = new byte[idleBgra.Length];
+                    Buffer.BlockCopy(idleBgra, 0, composed, 0, idleBgra.Length);
+
+                    int copyW = Math.Min(pw, baseW - entry.X);
+                    int copyH = Math.Min(ph, baseH - entry.Y);
+                    if (copyW > 0 && copyH > 0 && entry.X >= 0 && entry.Y >= 0)
+                    {
+                        int rowBytes = copyW * 4;
+                        for (int row = 0; row < copyH; row++)
+                        {
+                            Buffer.BlockCopy(pBytes, row * pStride, composed, (entry.Y + row) * bStride + entry.X * 4, rowBytes);
+                        }
+                    }
+
+                    var wb = BitmapSource.Create(baseW, baseH, 96, 96, PixelFormats.Bgra32, null, composed, bStride);
+                    wb.Freeze();
+                    outSprites[entry.Name] = wb;
+                    if (outMasks != null) outMasks[entry.Name] = BuildAlphaMaskFromBgra(composed, baseW, baseH);
+                }
+                else
+                {
+                    var fullBmp = LoadBitmapFromResource(asm, entry.Res);
+                    if (fullBmp != null)
+                    {
+                        outSprites[entry.Name] = fullBmp;
+                        if (outMasks != null) outMasks[entry.Name] = BuildAlphaMaskFromBitmapSource(fullBmp);
+                    }
+                }
+            }
+        }
+
+        private static BitmapImage LoadBitmapFromResource(Assembly asm, string resName)
+        {
+            try
+            {
+                using (var s = asm.GetManifestResourceStream(resName))
+                {
+                    if (s == null) return null;
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.StreamSource = s;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    return bmp;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static AlphaMask BuildAlphaMaskFromBitmapSource(BitmapSource src)
+        {
+            if (src == null) return null;
+            try
+            {
+                var fmt = new FormatConvertedBitmap(src, PixelFormats.Bgra32, null, 0);
+                int w = fmt.PixelWidth;
+                int h = fmt.PixelHeight;
+                byte[] pixels = new byte[w * 4 * h];
+                fmt.CopyPixels(pixels, w * 4, 0);
+                return BuildAlphaMaskFromBgra(pixels, w, h);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static AlphaMask BuildAlphaMaskFromBgra(byte[] pixels, int w, int h)
+        {
+            if (pixels == null || w <= 0 || h <= 0) return null;
+            // Downsample alpha mask cleanly to ~192px height for ultra-fast hit-testing
+            int targetH = Math.Min(192, h);
+            int targetW = Math.Max(1, (int)Math.Round(w * (targetH / (double)h)));
+            byte[] alpha = new byte[targetW * targetH];
+            for (int ty = 0; ty < targetH; ty++)
+            {
+                int sy = Math.Min(h - 1, (int)(ty * (h / (double)targetH)));
+                int rowOff = sy * w * 4;
+                int outRow = ty * targetW;
+                for (int tx = 0; tx < targetW; tx++)
+                {
+                    int sx = Math.Min(w - 1, (int)(tx * (w / (double)targetW)));
+                    alpha[outRow + tx] = pixels[rowOff + sx * 4 + 3];
+                }
+            }
+            return new AlphaMask { Alpha = alpha, Width = targetW, Height = targetH };
         }
 
         private void DiscoverCharacterPacks()
@@ -659,16 +891,23 @@ namespace QuietDeskPet
             _sprites.Clear();
             _masks.Clear();
 
-            foreach (var name in AllFrameNames)
+            if (pack.IsEmbedded)
             {
-                string path = ResolvePackSpritePath(pack, name);
-                if (!string.IsNullOrEmpty(path))
+                LoadEmbeddedSprites(_sprites, _masks);
+            }
+            else
+            {
+                foreach (var name in AllFrameNames)
                 {
-                    BitmapImage bmp = LoadBitmapReadOnly(path, 640);
-                    if (bmp != null) _sprites[name] = bmp;
+                    string path = ResolvePackSpritePath(pack, name);
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        BitmapImage bmp = LoadBitmapReadOnly(path, 640);
+                        if (bmp != null) _sprites[name] = bmp;
 
-                    AlphaMask mask = BuildAlphaMask(path);
-                    if (mask != null) _masks[name] = mask;
+                        AlphaMask mask = BuildAlphaMask(path);
+                        if (mask != null) _masks[name] = mask;
+                    }
                 }
             }
 
@@ -871,7 +1110,7 @@ namespace QuietDeskPet
             string prev = _renderedState;
             _renderedState = active;
 
-            BitmapImage bmp;
+            BitmapSource bmp;
             if (!_sprites.TryGetValue(active, out bmp)) _sprites.TryGetValue("idle", out bmp);
             if (bmp != null) _spriteImage.Source = bmp;
 
@@ -1042,11 +1281,50 @@ namespace QuietDeskPet
             }
         }
 
+        private void TryApplyWindowIcon()
+        {
+            try
+            {
+                string exePath = Assembly.GetExecutingAssembly().Location;
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                {
+                    using (var ico = System.Drawing.Icon.ExtractAssociatedIcon(exePath))
+                    {
+                        if (ico != null)
+                        {
+                            this.Icon = Imaging.CreateBitmapSourceFromHIcon(
+                                ico.Handle, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         private System.Drawing.Icon CreateTrayIcon()
         {
             if (_activePack == null) return null;
             try
             {
+                if (!string.IsNullOrWhiteSpace(_activePack.PackDir))
+                {
+                    string icoPath = Path.Combine(_activePack.PackDir, "icon.ico");
+                    if (File.Exists(icoPath))
+                    {
+                        return new System.Drawing.Icon(icoPath, 32, 32);
+                    }
+                }
+                if (_activePack.IsEmbedded)
+                {
+                    string exePath = Assembly.GetExecutingAssembly().Location;
+                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                    {
+                        var assoc = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+                        if (assoc != null) return assoc;
+                    }
+                    return null;
+                }
+
                 string avatarPath = Path.Combine(_activePack.SpriteDir, "avatar.png");
                 string idlePath = Path.Combine(_activePack.SpriteDir, "idle.png");
                 bool useAvatar = File.Exists(avatarPath);
@@ -2025,9 +2303,42 @@ namespace QuietDeskPet
             return value;
         }
 
+        public static string ExtractEmbeddedAudio(string packId)
+        {
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var s = asm.GetManifestResourceStream("emb_audio_sing.mp3"))
+                {
+                    if (s == null) return null;
+                    string tempDir = Path.Combine(Path.GetTempPath(), "QuietDeskPet");
+                    Directory.CreateDirectory(tempDir);
+                    string safeId = string.IsNullOrWhiteSpace(packId) ? "default" : packId;
+                    string outPath = Path.Combine(tempDir, safeId + "_sing.mp3");
+                    if (!File.Exists(outPath) || new FileInfo(outPath).Length != s.Length)
+                    {
+                        using (var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                        {
+                            s.CopyTo(fs);
+                        }
+                    }
+                    return outPath;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private string ResolveSingAudioPath()
         {
-            if (_activePack == null || string.IsNullOrWhiteSpace(_activePack.SingAudioFile) || string.IsNullOrWhiteSpace(_activePack.PackDir))
+            if (_activePack == null) return null;
+            if (_activePack.IsEmbedded)
+            {
+                return ExtractEmbeddedAudio(_activePack.Id);
+            }
+            if (string.IsNullOrWhiteSpace(_activePack.SingAudioFile) || string.IsNullOrWhiteSpace(_activePack.PackDir))
             {
                 return null;
             }
@@ -2168,6 +2479,8 @@ namespace QuietDeskPet
         {
             try
             {
+                string dir = Path.GetDirectoryName(_statePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 var ser = new JavaScriptSerializer();
                 string json = FormatJson(ser.Serialize(_state));
                 File.WriteAllText(_statePath, json, new UTF8Encoding(false));
@@ -2313,33 +2626,52 @@ namespace QuietDeskPet
             foreach (var p in packs)
             {
                 int loaded = 0;
-                foreach (var png in Directory.GetFiles(p.SpriteDir, "*.png"))
+                if (p.IsEmbedded)
                 {
-                    using (var fs = new FileStream(png, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    var embSprites = new Dictionary<string, BitmapSource>();
+                    var embMasks = new Dictionary<string, AlphaMask>();
+                    PetWindow.LoadEmbeddedSprites(embSprites, embMasks);
+                    foreach (var kv in embSprites)
                     {
-                        var bmp = new BitmapImage();
-                        bmp.BeginInit();
-                        bmp.CacheOption = BitmapCacheOption.OnLoad;
-                        bmp.DecodePixelHeight = 256;
-                        bmp.StreamSource = fs;
-                        bmp.EndInit();
-                        bmp.Freeze();
-                        lines.Add("OK    | " + p.Id + "/" + Path.GetFileName(png) + " -> " + bmp.PixelWidth + "x" + bmp.PixelHeight);
+                        lines.Add("EMB   | " + p.Id + "/" + kv.Key + " -> " + kv.Value.PixelWidth + "x" + kv.Value.PixelHeight);
                         loaded++;
                     }
-                }
-                if (!string.IsNullOrWhiteSpace(p.SingAudioFile))
-                {
-                    string rel = p.SingAudioFile.Replace('/', Path.DirectorySeparatorChar);
-                    string audioFull = Path.IsPathRooted(rel) ? rel : Path.Combine(p.PackDir, rel);
-                    if (File.Exists(audioFull))
+                    string audioPath = PetWindow.ExtractEmbeddedAudio(p.Id);
+                    if (!string.IsNullOrEmpty(audioPath) && File.Exists(audioPath))
                     {
-                        lines.Add("AUDIO | " + p.Id + "/" + p.SingAudioFile + " -> " + new FileInfo(audioFull).Length + " bytes");
+                        lines.Add("AUDIO | " + p.Id + "/embedded_sing.mp3 -> " + new FileInfo(audioPath).Length + " bytes");
                     }
-                    else
+                }
+                else
+                {
+                    foreach (var png in Directory.GetFiles(p.SpriteDir, "*.png"))
                     {
-                        lines.Add("MISS  | " + p.Id + "/" + p.SingAudioFile);
-                        allOk = false;
+                        using (var fs = new FileStream(png, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            var bmp = new BitmapImage();
+                            bmp.BeginInit();
+                            bmp.CacheOption = BitmapCacheOption.OnLoad;
+                            bmp.DecodePixelHeight = 256;
+                            bmp.StreamSource = fs;
+                            bmp.EndInit();
+                            bmp.Freeze();
+                            lines.Add("OK    | " + p.Id + "/" + Path.GetFileName(png) + " -> " + bmp.PixelWidth + "x" + bmp.PixelHeight);
+                            loaded++;
+                        }
+                    }
+                    if (!string.IsNullOrWhiteSpace(p.SingAudioFile))
+                    {
+                        string rel = p.SingAudioFile.Replace('/', Path.DirectorySeparatorChar);
+                        string audioFull = Path.IsPathRooted(rel) ? rel : Path.Combine(p.PackDir, rel);
+                        if (File.Exists(audioFull))
+                        {
+                            lines.Add("AUDIO | " + p.Id + "/" + p.SingAudioFile + " -> " + new FileInfo(audioFull).Length + " bytes");
+                        }
+                        else
+                        {
+                            lines.Add("MISS  | " + p.Id + "/" + p.SingAudioFile);
+                            allOk = false;
+                        }
                     }
                 }
                 if (loaded == 0) allOk = false;
