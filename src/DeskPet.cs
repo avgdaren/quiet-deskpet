@@ -36,6 +36,7 @@ namespace QuietDeskPet
         public double SeatAnchorX = 660;
         public double SeatAnchorY = 1080;
         public string CompanionLabel = "小憩";
+        public string ReadingLabel = "读书";
         public string BubbleBgHex = "#F8F6F2";
         public string BubbleBorderHex = "#D4C8BC";
         public string BubbleTextHex = "#3A322E";
@@ -145,6 +146,14 @@ namespace QuietDeskPet
             if (!string.IsNullOrWhiteSpace(label) && Specs.ContainsKey("companion"))
             {
                 Specs["companion"].Label = label.Trim();
+            }
+        }
+
+        public void SetReadingLabel(string label)
+        {
+            if (!string.IsNullOrWhiteSpace(label) && Specs.ContainsKey("reading"))
+            {
+                Specs["reading"].Label = label.Trim();
             }
         }
 
@@ -612,6 +621,7 @@ namespace QuietDeskPet
             }
 
             _timeline.SetCompanionLabel(pack.CompanionLabel);
+            _timeline.SetReadingLabel(pack.ReadingLabel);
             _timeline.Reset(NowMs());
             _timeline.PlayIfAvailable(new[] { "wave" }, NowMs());
             _renderedState = "";
@@ -1099,7 +1109,7 @@ namespace QuietDeskPet
             };
             addPin("静坐（恢复自动陪伴）", "idle");
             if (HasFrame("companion")) addPin("固定" + _timeline.Specs["companion"].Label, "companion");
-            if (HasFrame("reading")) addPin("固定读书", "reading");
+            if (HasFrame("reading")) addPin("固定" + _timeline.Specs["reading"].Label, "reading");
             if (HasFrame("doze")) addPin("进入打盹", "doze");
             menu.Items.Add(pinMenu);
 
