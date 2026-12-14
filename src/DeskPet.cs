@@ -1618,6 +1618,17 @@ namespace QuietDeskPet
 
             if (bmp != null) _spriteImage.Source = bmp;
 
+            // Static sitting pose switches (e.g. pulling out Dalieba / tea / smile / returning to idle)
+            // randomly (~55%) trigger a cute light feather shiver without overriding a fresh click-shiver!
+            if (useWings && !isBlink && !enteringPeek && !_isDragging && !string.IsNullOrEmpty(prev))
+            {
+                long nowW = NowMs();
+                if (nowW - _wingBurstStartMs > 280 && _rng.Next(0, 100) < 55)
+                {
+                    TriggerWingBurst(7.8 + _rng.NextDouble() * 2.8, 480.0);
+                }
+            }
+
             // Gentle optional whisper when she spontaneously pulls out Dalieba or tea while idling!
             if (_timeline.LastSpontaneousStartMs > 0 &&
                 _timeline.LastSpontaneousStartMs != _lastHandledSpontaneousMs &&
@@ -2223,7 +2234,7 @@ namespace QuietDeskPet
 
             if (_activeWings.Count > 0)
             {
-                var itemWings = new WinForms.ToolStripMenuItem("点击翅膀抖动效果")
+                var itemWings = new WinForms.ToolStripMenuItem("羽翼抖动效果（点击 / 切动作随机）")
                 {
                     Checked = _state.WingAnimation,
                     Enabled = !_state.ReducedMotion
@@ -2309,22 +2320,50 @@ namespace QuietDeskPet
             }
             menu.Items.Add(sizeMenu);
 
-            var opacityMenu = new WinForms.ToolStripMenuItem("透明度");
+            var opacityMenu = new WinForms.ToolStripMenuItem(_isFullscreenDimmed ? "透明度（当前全屏回避 30%）" : "透明度");
+            if (_isFullscreenDimmed)
+            {
+                var itemRestoreOp = new WinForms.ToolStripMenuItem("立即恢复不透明并关闭自动半透明");
+                itemRestoreOp.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _state.FullscreenAutoDim = false;
+                    _isFullscreenDimmed = false;
+                    Opacity = ClampOpacity(_state.Opacity);
+                    SaveUserState();
+                }));
+                opacityMenu.DropDownItems.Add(itemRestoreOp);
+                opacityMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+            }
             foreach (double op in new[] { 1.0, 0.9, 0.8 })
             {
                 double val = op;
-                var sub = new WinForms.ToolStripMenuItem(((int)Math.Round(val * 100)) + "%")
+                int pct = (int)Math.Round(val * 100);
+                var sub = new WinForms.ToolStripMenuItem(pct + "%" + (pct == 100 ? "（不透明）" : ""))
                 {
                     Checked = Math.Abs(_state.Opacity - val) < 0.02
                 };
                 sub.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
                 {
                     _state.Opacity = val;
+                    _isFullscreenDimmed = false;
                     Opacity = val;
                     SaveUserState();
                 }));
                 opacityMenu.DropDownItems.Add(sub);
             }
+            opacityMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+            var itemOpAutoDim = new WinForms.ToolStripMenuItem("全屏游戏/视频时自动半透明回避") { Checked = _state.FullscreenAutoDim };
+            itemOpAutoDim.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _state.FullscreenAutoDim = !_state.FullscreenAutoDim;
+                if (!_state.FullscreenAutoDim && _isFullscreenDimmed)
+                {
+                    _isFullscreenDimmed = false;
+                    Opacity = ClampOpacity(_state.Opacity);
+                }
+                SaveUserState();
+            }));
+            opacityMenu.DropDownItems.Add(itemOpAutoDim);
             menu.Items.Add(opacityMenu);
 
             var seatMenu = new WinForms.ToolStripMenuItem("任务栏落位方式");
@@ -3244,7 +3283,7 @@ namespace QuietDeskPet
             }
         }
 
-        private bool IsForegroundFullscreen(IntPtr fgHwnd, string procLower)
+        private bool IsForegroundFullscreenOnPetScreen(IntPtr fgHwnd, string procLower)
         {
             if (procLower == "explorer" || procLower == "progman" || procLower == "workerw" || procLower == "shellexperiencehost")
             {
@@ -3256,6 +3295,11 @@ namespace QuietDeskPet
             int h = r.Bottom - r.Top;
             if (w <= 0 || h <= 0) return false;
             var scr = WinForms.Screen.FromRectangle(new System.Drawing.Rectangle(r.Left, r.Top, w, h));
+            var petScr = GetCurrentMonitorScreen();
+            if (petScr != null && scr.DeviceName != petScr.DeviceName)
+            {
+                return false;
+            }
             var b = scr.Bounds;
             return r.Left <= b.Left + 2 && r.Top <= b.Top + 2 && r.Right >= b.Right - 2 && r.Bottom >= b.Bottom - 2;
         }
@@ -3289,8 +3333,13 @@ namespace QuietDeskPet
                 NativeMethods.GetWindowText(fg, sb, sb.Capacity);
                 string titleLower = sb.ToString().ToLowerInvariant();
 
-                // Fullscreen game/video gentle opacity dim so pet never obstructs full-screen experience
-                bool isFs = _state.FullscreenAutoDim && IsForegroundFullscreen(fg, procLower);
+                string cat = ClassifyActivity(procLower, titleLower);
+                _currentActivityLabel = GetActivityDisplayName(cat);
+
+                // Only auto-dim when an actual fullscreen GAME or VIDEO covers the SAME monitor as the pet!
+                bool isFs = _state.FullscreenAutoDim &&
+                            (cat == "game" || cat == "video") &&
+                            IsForegroundFullscreenOnPetScreen(fg, procLower);
                 if (isFs && !_isFullscreenDimmed && !_isDragging)
                 {
                     _isFullscreenDimmed = true;
@@ -3301,9 +3350,6 @@ namespace QuietDeskPet
                     _isFullscreenDimmed = false;
                     Opacity = ClampOpacity(_state.Opacity);
                 }
-
-                string cat = ClassifyActivity(procLower, titleLower);
-                _currentActivityLabel = GetActivityDisplayName(cat);
 
                 if (!_state.ActivityAware || _isDragging || _isCurrentlyPeeking || _isMusicPlaying) return;
                 if (!string.IsNullOrEmpty(_timeline.Pin)) return;
