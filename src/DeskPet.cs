@@ -37,6 +37,7 @@ namespace QuietDeskPet
         public double SeatAnchorY = 1080;
         public string CompanionLabel = "小憩";
         public string ReadingLabel = "读书";
+        public Dictionary<string, string> FrameLabels = null;
         public string BubbleBgHex = "#F8F6F2";
         public string BubbleBorderHex = "#D4C8BC";
         public string BubbleTextHex = "#3A322E";
@@ -106,28 +107,46 @@ namespace QuietDeskPet
         public bool AutoIdle = true;
 
         private Func<string, bool> _hasFrame;
-        private bool _altTap;
+        private int _tapIndex;
         private long _idleAnchorMs;
         private long _nextBlinkMs;
         private long _lastTapMs = -10000;
         private readonly List<QueueItem> _queue = new List<QueueItem>();
         private readonly Random _rng = new Random();
 
-        private static readonly string[] IdleOrder = new[] { "doze", "sleepy", "reading", "sip", "companion", "hair_tuck" };
+        private static readonly string[] IdleOrder = new[]
+        {
+            "doze", "sleepy", "reading", "sip", "companion",
+            "tea", "sing", "feast", "hair_tuck", "pray", "poke"
+        };
+        private static readonly string[] TapPool = new[]
+        {
+            "smile", "curious", "poke", "feast", "sing", "pray", "tea", "eclipse"
+        };
+        private static readonly string[] PinnableStates = new[]
+        {
+            "companion", "reading", "eclipse", "feast", "tea", "sing", "pray", "poke", "doze"
+        };
 
         public PetTimeline(long nowMs, Func<string, bool> hasFrame)
         {
             _hasFrame = hasFrame;
             Register("idle", "静坐", 0, 0, 0, false);
             Register("blink", "眨眼", 110, 0, 0, false);
-            Register("smile", "轻笑", 750, 0, 0, false);
+            Register("smile", "轻笑", 950, 0, 0, false);
             Register("drag", "拎起", 0, 0, 0, false);
             Register("landing", "落座", 340, 0, 0, false);
             Register("wave", "招手", 1200, 0, 0, false);
-            Register("curious", "好奇", 950, 0, 0, false);
-            Register("smile_warm", "暖笑", 850, 0, 0, false);
+            Register("curious", "好奇", 1100, 0, 0, false);
+            Register("smile_warm", "暖笑", 950, 0, 0, false);
             Register("listening", "聆听", 1800, 0, 0, false);
+            Register("poke", "戳一戳", 2100, 90000, 92200, false);
+            Register("pray", "合十祈祷", 2000, 150000, 152200, false);
             Register("hair_tuck", "挽发", 1550, 180000, 181550, false);
+            Register("feast", "炫甜点", 2300, 240000, 242500, false);
+            Register("sing", "哼歌", 2200, 300000, 302400, false);
+            Register("tea", "捧茶", 2200, 360000, 362400, false);
+            Register("eclipse", "月全食", 2600, 0, 0, false);
             Register("companion", "小憩", 0, 480000, 780000, false);
             Register("sip", "互动", 1500, 570000, 571500, false);
             Register("reading", "读书", 0, 780000, 1198000, false);
@@ -139,6 +158,23 @@ namespace QuietDeskPet
 
             Reset(nowMs);
             PlayIfAvailable(new[] { "wave" }, nowMs);
+        }
+
+        public void SetFrameLabels(Dictionary<string, string> labels)
+        {
+            if (labels == null) return;
+            foreach (var kv in labels)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value) && Specs.ContainsKey(kv.Key))
+                {
+                    Specs[kv.Key].Label = kv.Value.Trim();
+                }
+            }
+        }
+
+        public static bool IsPinnable(string name)
+        {
+            return Array.IndexOf(PinnableStates, name) >= 0;
         }
 
         public void SetCompanionLabel(string label)
@@ -220,7 +256,7 @@ namespace QuietDeskPet
                 foreach (var name in IdleOrder)
                 {
                     if (!Has(name)) continue;
-                    if (ReducedMotion && (name == "sip" || name == "hair_tuck" || name == "sleepy")) continue;
+                    if (ReducedMotion && (name == "sip" || name == "hair_tuck" || name == "sleepy" || name == "poke" || name == "pray" || name == "feast" || name == "sing" || name == "tea")) continue;
                     StateSpec s = Specs[name];
                     // If "reading" isn't in this pack, let "companion" span until sleepy/doze (1200s)
                     long effectiveEnd = s.IdleEndMs;
@@ -276,7 +312,7 @@ namespace QuietDeskPet
                 return Active(nowMs);
             }
 
-            if (kind == "pin" && (value == "companion" || value == "reading" || value == "doze") && Has(value))
+            if (kind == "pin" && IsPinnable(value) && Has(value))
             {
                 Pin = value;
                 return Pin;
@@ -285,7 +321,7 @@ namespace QuietDeskPet
             if (kind == "show" && !string.IsNullOrEmpty(value) && Specs.ContainsKey(value) && Has(value))
             {
                 if (value.StartsWith("peek_")) Edge = value.Substring(5);
-                else if (value == "companion" || value == "reading" || value == "doze") Pin = value;
+                else if (value == "companion" || value == "reading" || value == "doze" || value == "eclipse") Pin = value;
                 else if (value == "sip") { if (Has("companion")) Pin = "companion"; PlayIfAvailable(new[] { "sip" }, nowMs); }
                 else if (value == "sleepy") { if (Has("doze")) Pin = "doze"; PlayIfAvailable(new[] { "sleepy" }, nowMs); }
                 else if (value != "idle") PlayIfAvailable(new[] { value }, nowMs);
@@ -320,17 +356,24 @@ namespace QuietDeskPet
                 {
                     PlayIfAvailable(new[] { "listening" }, nowMs);
                 }
-                else if (nowMs - _lastTapMs < 380 && (Has("smile_warm") || Has("smile")))
+                else if (nowMs - _lastTapMs < 380 && (Has("eclipse") || Has("smile_warm") || Has("smile")))
                 {
-                    PlayIfAvailable(new[] { Has("smile_warm") ? "smile_warm" : "smile" }, nowMs);
+                    string special = Has("eclipse") ? "eclipse" : (Has("smile_warm") ? "smile_warm" : "smile");
+                    PlayIfAvailable(new[] { special }, nowMs);
                 }
                 else
                 {
-                    _altTap = !_altTap;
-                    string first = _altTap ? "curious" : "smile";
-                    string second = _altTap ? "smile" : "curious";
-                    if (Has(first)) PlayIfAvailable(new[] { first }, nowMs);
-                    else if (Has(second)) PlayIfAvailable(new[] { second }, nowMs);
+                    var avail = new List<string>();
+                    foreach (var cand in TapPool)
+                    {
+                        if (Has(cand)) avail.Add(cand);
+                    }
+                    if (avail.Count > 0)
+                    {
+                        string pick = avail[_tapIndex % avail.Count];
+                        _tapIndex++;
+                        PlayIfAvailable(new[] { pick }, nowMs);
+                    }
                 }
                 _lastTapMs = nowMs;
             }
@@ -399,8 +442,9 @@ namespace QuietDeskPet
         private static readonly string[] AllFrameNames = new[]
         {
             "idle", "blink", "smile", "drag", "landing", "wave",
-            "curious", "smile_warm", "listening", "hair_tuck",
-            "companion", "sip", "reading", "sleepy", "doze", "waking",
+            "curious", "smile_warm", "listening",
+            "poke", "pray", "feast", "sing", "tea", "eclipse",
+            "hair_tuck", "companion", "sip", "reading", "sleepy", "doze", "waking",
             "peek_left", "peek_right"
         };
 
@@ -622,6 +666,7 @@ namespace QuietDeskPet
 
             _timeline.SetCompanionLabel(pack.CompanionLabel);
             _timeline.SetReadingLabel(pack.ReadingLabel);
+            _timeline.SetFrameLabels(pack.FrameLabels);
             _timeline.Reset(NowMs());
             _timeline.PlayIfAvailable(new[] { "wave" }, NowMs());
             _renderedState = "";
@@ -1108,9 +1153,10 @@ namespace QuietDeskPet
                 pinMenu.DropDownItems.Add(sub);
             };
             addPin("静坐（恢复自动陪伴）", "idle");
-            if (HasFrame("companion")) addPin("固定" + _timeline.Specs["companion"].Label, "companion");
-            if (HasFrame("reading")) addPin("固定" + _timeline.Specs["reading"].Label, "reading");
-            if (HasFrame("doze")) addPin("进入打盹", "doze");
+            foreach (var pKey in new[] { "companion", "reading", "eclipse", "feast", "poke", "tea", "sing", "pray", "doze" })
+            {
+                if (HasFrame(pKey)) addPin("固定" + _timeline.Specs[pKey].Label, pKey);
+            }
             menu.Items.Add(pinMenu);
 
             // Edge peek

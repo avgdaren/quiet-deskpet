@@ -12,6 +12,14 @@
   "SeatAnchorY": 943,
   "CompanionLabel": "抱努昂诺塔",
   "ReadingLabel": "抱木偶玩偶",
+  "FrameLabels": {
+    "poke": "手指戳木偶",
+    "feast": "茶歇炫曲奇",
+    "eclipse": "绯红月全食",
+    "tea": "茶歇红茶",
+    "pray": "合十祈祷",
+    "sing": "月下哼歌"
+  },
   "BubbleBgHex": "#F3F6FC",
   "BubbleBorderHex": "#C7D4EA",
   "BubbleTextHex": "#2F394D",
