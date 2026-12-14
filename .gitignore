@@ -1,0 +1,8 @@
+DeskPet.exe
+pet_state.json
+selftest_report.txt
+_verify_*.exe
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

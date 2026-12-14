@@ -1,0 +1,28 @@
+{
+  "Id": "columbina",
+  "Name": "哥伦比娅",
+  "Subtitle": "少女 · 月之歌",
+  "Author": "avgdaren",
+  "SourceNote": "非盈利同人演示角色包，参考《原神》官方 Q 版审美风格（AI 辅助制作），角色版权归米哈游 / HoYoverse 所有。",
+  "CanvasWidth": 1086,
+  "CanvasHeight": 1448,
+  "DefaultHeight": 192,
+  "PeekHeight": 112,
+  "SeatAnchorX": 543,
+  "SeatAnchorY": 1080,
+  "CompanionLabel": "抱白鸽",
+  "BubbleBgHex": "#F3F6FC",
+  "BubbleBorderHex": "#C7D4EA",
+  "BubbleTextHex": "#2F394D",
+  "WakeLine": "嗯……月光还在呢。",
+  "QuietLines": [
+    "嗯，我在听。",
+    "今晚的月色很安静呢。",
+    "慢慢来，不必着急。",
+    "累了就闭上眼睛歇一会儿吧。",
+    "轻轻哼一首歌给你听。",
+    "风好像变温柔了。",
+    "不用说话也没关系。",
+    "我就在这里陪着你。"
+  ]
+}
