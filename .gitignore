@@ -7,3 +7,5 @@ _verify_*.exe
 .DS_Store
 Thumbs.db
 qa_192px.png
+dist/
+characters/*/audio/*.mp3

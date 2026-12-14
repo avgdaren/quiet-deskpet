@@ -45,6 +45,8 @@ namespace QuietDeskPet
         public string[] QuietLines = new[] { "嗯，我在。", "慢慢来，不着急。" };
         public string ActionLabel = "";
         public string ActionUrl = "";
+        public string SingAudioFile = "";
+        public string SingAudioTitle = "";
 
         [ScriptIgnore]
         public string PackDir;
@@ -62,6 +64,9 @@ namespace QuietDeskPet
         public bool ReducedMotion = false;
         public bool ShowClickBubble = true;
         public bool DragTilt = true;
+        public bool MusicEnabled = true;
+        public bool MusicLoop = false;
+        public double MusicVolume = 0.45;
         public double Opacity = 1.0;
         public bool HiddenToTray = false;
         public bool Topmost = true;
@@ -463,6 +468,8 @@ namespace QuietDeskPet
         private PetTimeline _timeline;
         private string _renderedState = "";
         private AlphaMask _currentMask;
+        private MediaPlayer _musicPlayer;
+        private bool _isMusicPlaying;
 
         private Grid _rootGrid;
         private Border _bubbleBorder;
@@ -644,6 +651,7 @@ namespace QuietDeskPet
 
         private void LoadCharacterPack(CharacterConfig pack, bool save)
         {
+            StopMusic();
             _activePack = pack;
             _state.ActiveCharacterId = pack.Id;
             Title = pack.Name + " · Quiet DeskPet";
@@ -1111,6 +1119,71 @@ namespace QuietDeskPet
                 menu.Items.Add(itemAct);
             }
 
+            if (HasSingAudio())
+            {
+                string songTitle = GetSingAudioTitle();
+                string musicLabel = _isMusicPlaying
+                    ? ("♪ 停止唱歌《" + songTitle + "》")
+                    : ("♪ 唱一首歌《" + songTitle + "》");
+                var itemSing = new WinForms.ToolStripMenuItem(musicLabel);
+                itemSing.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_isMusicPlaying)
+                    {
+                        StopMusic();
+                        if (_timeline.Pin == "sing")
+                        {
+                            _timeline.HandleEvent("show", NowMs(), "idle");
+                            RenderIfChanged();
+                        }
+                        ShowQuietBubble("♪ 歌声先停在这里啦。");
+                    }
+                    else
+                    {
+                        if (_state.HiddenToTray) ShowFromTray();
+                        StartSingWithMusic(true);
+                    }
+                }));
+                menu.Items.Add(itemSing);
+
+                var audioMenu = new WinForms.ToolStripMenuItem("歌声设置");
+                var itemMusicEnable = new WinForms.ToolStripMenuItem("唱歌动作时播放音乐") { Checked = _state.MusicEnabled };
+                itemMusicEnable.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _state.MusicEnabled = !_state.MusicEnabled;
+                    if (!_state.MusicEnabled) StopMusic();
+                    SaveUserState();
+                }));
+                audioMenu.DropDownItems.Add(itemMusicEnable);
+
+                var itemMusicLoop = new WinForms.ToolStripMenuItem("单曲循环") { Checked = _state.MusicLoop };
+                itemMusicLoop.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _state.MusicLoop = !_state.MusicLoop;
+                    SaveUserState();
+                }));
+                audioMenu.DropDownItems.Add(itemMusicLoop);
+                audioMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
+
+                foreach (double vol in new[] { 0.25, 0.45, 0.70, 1.0 })
+                {
+                    double v = vol;
+                    int pct = (int)Math.Round(v * 100);
+                    var subV = new WinForms.ToolStripMenuItem("音量 " + pct + "%" + (pct == 45 ? "（柔和）" : ""))
+                    {
+                        Checked = Math.Abs(_state.MusicVolume - v) < 0.04
+                    };
+                    subV.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _state.MusicVolume = v;
+                        if (_musicPlayer != null) _musicPlayer.Volume = ClampVolume(v);
+                        SaveUserState();
+                    }));
+                    audioMenu.DropDownItems.Add(subV);
+                }
+                menu.Items.Add(audioMenu);
+            }
+
             // Character pack switcher
             if (_packs.Count > 0)
             {
@@ -1145,6 +1218,12 @@ namespace QuietDeskPet
                 sub.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_state.HiddenToTray) ShowFromTray();
+                    if (stateKey == "sing")
+                    {
+                        StartSingWithMusic(true);
+                        return;
+                    }
+                    StopMusic();
                     if (stateKey == "idle") _timeline.HandleEvent("show", NowMs(), "idle");
                     else _timeline.HandleEvent("pin", NowMs(), stateKey);
                     HideQuietBubbleImmediate();
@@ -1208,6 +1287,12 @@ namespace QuietDeskPet
                 sub.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_state.HiddenToTray) ShowFromTray();
+                    if (frameKey == "sing")
+                    {
+                        StartSingWithMusic(true);
+                        return;
+                    }
+                    StopMusic();
                     if (frameKey.StartsWith("peek_")) SavePreDockIfSitting();
                     _timeline.HandleEvent("show", NowMs(), frameKey);
                     RenderIfChanged();
@@ -1584,8 +1669,25 @@ namespace QuietDeskPet
             }
             else
             {
+                if (_isMusicPlaying)
+                {
+                    StopMusic();
+                    _timeline.Reset(NowMs());
+                    _timeline.PlayIfAvailable(new[] { "smile" }, NowMs());
+                    RenderIfChanged();
+                    ShowQuietBubble("♪ 歌声先停在这里啦。");
+                    e.Handled = true;
+                    return;
+                }
+
                 string beforeTap = _timeline.Active(NowMs());
                 string afterTap = _timeline.HandleEvent("tap", NowMs(), null);
+                if (afterTap == "sing" && _state.MusicEnabled && HasSingAudio())
+                {
+                    StartSingWithMusic(true);
+                    e.Handled = true;
+                    return;
+                }
                 RenderIfChanged();
 
                 if (beforeTap == "peek_left" || beforeTap == "peek_right")
@@ -1659,12 +1761,15 @@ namespace QuietDeskPet
 
             if (dockSide != null)
             {
+                StopMusic();
                 _timeline.HandleEvent("drop", NowMs(), dockSide);
                 RenderIfChanged();
                 return;
             }
 
+            bool keepSinging = _isMusicPlaying && HasFrame("sing");
             _timeline.HandleEvent("drop", NowMs(), null);
+            if (keepSinging) _timeline.HandleEvent("pin", NowMs(), "sing");
             RenderIfChanged();
 
             double targetTop = GetTaskbarSeatTop();
@@ -1898,6 +2003,7 @@ namespace QuietDeskPet
 
         private void HideToTray(bool showBalloonHint)
         {
+            StopMusic();
             _state.HiddenToTray = true;
             HideQuietBubbleImmediate();
             Hide();
@@ -1909,6 +2015,122 @@ namespace QuietDeskPet
                 _trayIcon.BalloonTipTitle = name + "已收起到托盘";
                 _trayIcon.BalloonTipText = "按 Ctrl+Alt+H 或点击右下角托盘图标即可找回。";
                 _trayIcon.ShowBalloonTip(2000);
+            }
+        }
+
+        private static double ClampVolume(double value)
+        {
+            if (value < 0.0) return 0.0;
+            if (value > 1.0) return 1.0;
+            return value;
+        }
+
+        private string ResolveSingAudioPath()
+        {
+            if (_activePack == null || string.IsNullOrWhiteSpace(_activePack.SingAudioFile) || string.IsNullOrWhiteSpace(_activePack.PackDir))
+            {
+                return null;
+            }
+            string rel = _activePack.SingAudioFile.Replace('/', Path.DirectorySeparatorChar);
+            string full = Path.IsPathRooted(rel) ? rel : Path.Combine(_activePack.PackDir, rel);
+            return File.Exists(full) ? full : null;
+        }
+
+        private bool HasSingAudio()
+        {
+            return !string.IsNullOrEmpty(ResolveSingAudioPath());
+        }
+
+        private string GetSingAudioTitle()
+        {
+            if (_activePack != null && !string.IsNullOrWhiteSpace(_activePack.SingAudioTitle))
+            {
+                return _activePack.SingAudioTitle.Trim();
+            }
+            string p = ResolveSingAudioPath();
+            return string.IsNullOrEmpty(p) ? "歌曲" : Path.GetFileNameWithoutExtension(p);
+        }
+
+        private void StartSingWithMusic(bool showNotice)
+        {
+            if (HasFrame("sing"))
+            {
+                _timeline.HandleEvent("pin", NowMs(), "sing");
+            }
+            RenderIfChanged();
+
+            string audioPath = ResolveSingAudioPath();
+            if (!_state.MusicEnabled || string.IsNullOrEmpty(audioPath))
+            {
+                if (showNotice) ShowQuietBubble("♪ 正在轻声哼歌…");
+                return;
+            }
+
+            try
+            {
+                if (_musicPlayer == null)
+                {
+                    _musicPlayer = new MediaPlayer();
+                    _musicPlayer.MediaEnded += (s, e) => Dispatcher.BeginInvoke(new Action(OnMusicEnded));
+                    _musicPlayer.MediaFailed += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _isMusicPlaying = false;
+                    }));
+                }
+                else
+                {
+                    _musicPlayer.Stop();
+                    _musicPlayer.Close();
+                }
+
+                _musicPlayer.Open(new Uri(audioPath, UriKind.Absolute));
+                _musicPlayer.Volume = ClampVolume(_state.MusicVolume);
+                _musicPlayer.Play();
+                _isMusicPlaying = true;
+
+                if (showNotice)
+                {
+                    ShowQuietBubble("♪ 正在轻唱《" + GetSingAudioTitle() + "》…（再点一下可停）");
+                }
+            }
+            catch
+            {
+                _isMusicPlaying = false;
+            }
+        }
+
+        private void OnMusicEnded()
+        {
+            if (_isMusicPlaying && _state.MusicLoop && _musicPlayer != null)
+            {
+                try
+                {
+                    _musicPlayer.Position = TimeSpan.Zero;
+                    _musicPlayer.Play();
+                    return;
+                }
+                catch { }
+            }
+
+            StopMusic();
+            if (_timeline != null && _timeline.Pin == "sing")
+            {
+                _timeline.HandleEvent("show", NowMs(), "idle");
+                RenderIfChanged();
+            }
+        }
+
+        private void StopMusic()
+        {
+            _isMusicPlaying = false;
+            if (_musicPlayer != null)
+            {
+                try
+                {
+                    _musicPlayer.Stop();
+                    _musicPlayer.Close();
+                }
+                catch { }
             }
         }
 
@@ -1933,6 +2155,7 @@ namespace QuietDeskPet
                 if (loaded.SpriteHeight < 96 || loaded.SpriteHeight > 420) loaded.SpriteHeight = def.SpriteHeight;
                 if (loaded.SeatMode != "taskbar-sit" && loaded.SeatMode != "above-taskbar") loaded.SeatMode = def.SeatMode;
                 loaded.Opacity = ClampOpacity(loaded.Opacity);
+                loaded.MusicVolume = ClampVolume(loaded.MusicVolume <= 0.001 ? def.MusicVolume : loaded.MusicVolume);
                 return loaded;
             }
             catch
@@ -1994,6 +2217,7 @@ namespace QuietDeskPet
                 return;
             }
 
+            StopMusic();
             _tickTimer.Stop();
             _bubbleTimer.Stop();
 
@@ -2102,6 +2326,20 @@ namespace QuietDeskPet
                         bmp.Freeze();
                         lines.Add("OK    | " + p.Id + "/" + Path.GetFileName(png) + " -> " + bmp.PixelWidth + "x" + bmp.PixelHeight);
                         loaded++;
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(p.SingAudioFile))
+                {
+                    string rel = p.SingAudioFile.Replace('/', Path.DirectorySeparatorChar);
+                    string audioFull = Path.IsPathRooted(rel) ? rel : Path.Combine(p.PackDir, rel);
+                    if (File.Exists(audioFull))
+                    {
+                        lines.Add("AUDIO | " + p.Id + "/" + p.SingAudioFile + " -> " + new FileInfo(audioFull).Length + " bytes");
+                    }
+                    else
+                    {
+                        lines.Add("MISS  | " + p.Id + "/" + p.SingAudioFile);
+                        allOk = false;
                     }
                 }
                 if (loaded == 0) allOk = false;
