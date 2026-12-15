@@ -8,4 +8,5 @@ _verify_*.exe
 Thumbs.db
 qa_192px.png
 dist/
+promo/
 characters/*/audio/*.mp3
