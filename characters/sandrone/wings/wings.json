@@ -1,0 +1,27 @@
+{
+  "CanvasWidth": 554,
+  "CanvasHeight": 640,
+  "CutoutFile": "key_cutout.png",
+  "SkipFrames": [
+    "peek_left",
+    "peek_right"
+  ],
+  "Wings": [
+    {
+      "Id": "windup_key",
+      "File": "windup_key.png",
+      "X": 344,
+      "Y": 324,
+      "W": 57,
+      "H": 80,
+      "PivotX": 372.5,
+      "PivotY": 364.0,
+      "Side": 1,
+      "Phase": 0.0,
+      "Amp": 1.0,
+      "AnimMode": "spin3d",
+      "IdleSpeedDegPerSec": 55.0,
+      "BurstSpeedDegPerSec": 540.0
+    }
+  ]
+}

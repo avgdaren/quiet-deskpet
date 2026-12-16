@@ -92,6 +92,9 @@ namespace QuietDeskPet
         public int Side = -1;
         public double Phase = 0.0;
         public double Amp = 1.0;
+        public string AnimMode = "shiver"; // shiver | spin3d | spin2d
+        public double IdleSpeedDegPerSec = 0.0;
+        public double BurstSpeedDegPerSec = 0.0;
     }
 
     public class WingRigConfig
@@ -107,11 +110,15 @@ namespace QuietDeskPet
     {
         public WingPartSpec Spec;
         public RotateTransform Rotate;
+        public ScaleTransform Scale;
+        public double SpinPhaseDeg;
+        public long LastTickMs;
     }
 
     public class PetUserState
     {
         public string ActiveCharacterId = "";
+        public string TeaPartyPartnerId = "";
         public int SpriteHeight = 192;
         public string SeatMode = "taskbar-sit";   // taskbar-sit | above-taskbar
         public bool AutoBlink = true;
@@ -281,6 +288,13 @@ namespace QuietDeskPet
         private bool Has(string name)
         {
             return _hasFrame != null && _hasFrame(name);
+        }
+
+        public void PlayFor(string name, int holdMs, long nowMs)
+        {
+            if (string.IsNullOrEmpty(name) || !Has(name) || holdMs <= 0) return;
+            _queue.Clear();
+            _queue.Add(new QueueItem { Name = name, EndMs = nowMs + holdMs });
         }
 
         public void Reset(long nowMs)
@@ -706,23 +720,44 @@ namespace QuietDeskPet
         private HwndSource _hwndSource;
         private bool _hotkeyRegistered;
         private bool _isClosingForExit;
+        private readonly bool _isCompanionWindow;
+        private readonly string _forcedCharacterId;
+        private readonly PetWindow _primaryOwner;
+        private PetWindow _companionWindow;
+        private DispatcherTimer _partnerReactTimer;
+        private bool _suppressNextPlushieSync;
+        private bool _suppressNextMoonlightSync;
+        private long _lastProximitySnuggleMs = -10000;
 
-        public PetWindow(string appDir)
+        public PetWindow(string appDir) : this(appDir, null, null) { }
+
+        public PetWindow(string appDir, string forcedCharacterId, PetWindow primaryOwner)
         {
             _appDir = appDir;
+            _forcedCharacterId = forcedCharacterId;
+            _primaryOwner = primaryOwner;
+            _isCompanionWindow = (primaryOwner != null);
             _charactersRoot = Path.Combine(_appDir, "characters");
+            string stateFileName = _isCompanionWindow && !string.IsNullOrWhiteSpace(forcedCharacterId)
+                ? ("pet_state_" + forcedCharacterId + ".json")
+                : "pet_state.json";
             if (Directory.Exists(_charactersRoot))
             {
-                _statePath = Path.Combine(_appDir, "pet_state.json");
+                _statePath = Path.Combine(_appDir, stateFileName);
             }
             else
             {
                 string localDir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "QuietDeskPet");
-                _statePath = Path.Combine(localDir, "pet_state.json");
+                _statePath = Path.Combine(localDir, stateFileName);
             }
             _state = LoadUserState();
+            if (_isCompanionWindow && !string.IsNullOrWhiteSpace(_forcedCharacterId))
+            {
+                _state.ActiveCharacterId = _forcedCharacterId;
+                _state.HiddenToTray = false;
+            }
 
             _timeline = new PetTimeline(NowMs(), HasFrame);
             SyncTimelineFlags();
@@ -741,7 +776,8 @@ namespace QuietDeskPet
             DiscoverCharacterPacks();
             SelectInitialCharacterPack();
             SetupTimers();
-            SetupTrayIcon();
+            SetupContextMenu();
+            if (!_isCompanionWindow) SetupTrayIcon();
             ApplyViewportForState("idle", false);
 
             SourceInitialized += OnSourceInitialized;
@@ -819,11 +855,53 @@ namespace QuietDeskPet
             }
             if (result.Count == 0)
             {
-                var emb = LoadEmbeddedPackConfig();
-                if (emb != null) result.Add(emb);
+                var embList = LoadAllEmbeddedPackConfigs();
+                if (embList != null && embList.Count > 0)
+                {
+                    result.AddRange(embList);
+                }
+                else
+                {
+                    var emb = LoadEmbeddedPackConfig(null);
+                    if (emb != null) result.Add(emb);
+                }
             }
             result.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
             return result;
+        }
+
+        private static string EmbRes(string packId, string suffix)
+        {
+            if (string.IsNullOrWhiteSpace(packId)) return "emb_" + suffix;
+            return "emb_" + packId.Trim().ToLowerInvariant() + "_" + suffix;
+        }
+
+        public static List<CharacterConfig> LoadAllEmbeddedPackConfigs()
+        {
+            var list = new List<CharacterConfig>();
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var s = asm.GetManifestResourceStream("emb_packs.json"))
+                {
+                    if (s == null) return list;
+                    using (var sr = new StreamReader(s, Encoding.UTF8))
+                    {
+                        var ser = new JavaScriptSerializer();
+                        var ids = ser.Deserialize<string[]>(sr.ReadToEnd());
+                        if (ids != null)
+                        {
+                            foreach (var id in ids)
+                            {
+                                var cfg = LoadEmbeddedPackConfig(id);
+                                if (cfg != null) list.Add(cfg);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
         }
 
         private static CharacterConfig NormalizeCharacterConfig(CharacterConfig cfg, string fallbackId)
@@ -844,12 +922,16 @@ namespace QuietDeskPet
             return cfg;
         }
 
-        public static EmbeddedManifest LoadEmbeddedManifest()
+        public static EmbeddedManifest LoadEmbeddedManifest(string packId = null)
         {
             try
             {
                 var asm = Assembly.GetExecutingAssembly();
-                using (var s = asm.GetManifestResourceStream("emb_manifest.json"))
+                Stream s = !string.IsNullOrWhiteSpace(packId)
+                    ? asm.GetManifestResourceStream(EmbRes(packId, "manifest.json"))
+                    : null;
+                if (s == null) s = asm.GetManifestResourceStream("emb_manifest.json");
+                using (s)
                 {
                     if (s == null) return null;
                     using (var sr = new StreamReader(s, Encoding.UTF8))
@@ -865,15 +947,19 @@ namespace QuietDeskPet
             }
         }
 
-        public static CharacterConfig LoadEmbeddedPackConfig()
+        public static CharacterConfig LoadEmbeddedPackConfig(string packId = null)
         {
-            var manifest = LoadEmbeddedManifest();
+            var manifest = LoadEmbeddedManifest(packId);
             if (manifest == null) return null;
             try
             {
                 var asm = Assembly.GetExecutingAssembly();
                 CharacterConfig cfg = null;
-                using (var s = asm.GetManifestResourceStream("emb_character.json"))
+                Stream s = !string.IsNullOrWhiteSpace(packId)
+                    ? asm.GetManifestResourceStream(EmbRes(packId, "character.json"))
+                    : null;
+                if (s == null) s = asm.GetManifestResourceStream("emb_character.json");
+                using (s)
                 {
                     if (s != null)
                     {
@@ -884,7 +970,8 @@ namespace QuietDeskPet
                         }
                     }
                 }
-                cfg = NormalizeCharacterConfig(cfg, string.IsNullOrWhiteSpace(manifest.Id) ? "embedded" : manifest.Id);
+                string fb = !string.IsNullOrWhiteSpace(packId) ? packId : (string.IsNullOrWhiteSpace(manifest.Id) ? "embedded" : manifest.Id);
+                cfg = NormalizeCharacterConfig(cfg, fb);
                 cfg.IsEmbedded = true;
                 cfg.PackDir = "";
                 cfg.SpriteDir = "";
@@ -896,9 +983,9 @@ namespace QuietDeskPet
             }
         }
 
-        public static void LoadEmbeddedSprites(Dictionary<string, BitmapSource> outSprites, Dictionary<string, AlphaMask> outMasks)
+        public static void LoadEmbeddedSprites(Dictionary<string, BitmapSource> outSprites, Dictionary<string, AlphaMask> outMasks, string packId = null)
         {
-            var manifest = LoadEmbeddedManifest();
+            var manifest = LoadEmbeddedManifest(packId);
             if (manifest == null || manifest.Sprites == null) return;
             var asm = Assembly.GetExecutingAssembly();
 
@@ -1070,7 +1157,7 @@ namespace QuietDeskPet
 
             if (pack.IsEmbedded)
             {
-                LoadEmbeddedSprites(_sprites, _masks);
+                LoadEmbeddedSprites(_sprites, _masks, pack.Id);
             }
             else
             {
@@ -1215,7 +1302,9 @@ namespace QuietDeskPet
                 if (pack.IsEmbedded)
                 {
                     var asm = Assembly.GetExecutingAssembly();
-                    using (var s = asm.GetManifestResourceStream("emb_wings.json"))
+                    Stream s = asm.GetManifestResourceStream(EmbRes(pack.Id, "wings.json"));
+                    if (s == null) s = asm.GetManifestResourceStream("emb_wings.json");
+                    using (s)
                     {
                         if (s == null) return null;
                         using (var sr = new StreamReader(s, Encoding.UTF8))
@@ -1240,7 +1329,11 @@ namespace QuietDeskPet
             if (pack == null) return null;
             if (pack.IsEmbedded)
             {
-                return LoadBitmapFromResource(Assembly.GetExecutingAssembly(), embResName);
+                var asm = Assembly.GetExecutingAssembly();
+                var pref = EmbRes(pack.Id, embResName.StartsWith("emb_") ? embResName.Substring(4) : embResName);
+                var bmpPref = LoadBitmapFromResource(asm, pref);
+                if (bmpPref != null) return bmpPref;
+                return LoadBitmapFromResource(asm, embResName);
             }
             if (string.IsNullOrWhiteSpace(pack.PackDir) || string.IsNullOrWhiteSpace(relFile)) return null;
             string full = Path.Combine(Path.Combine(pack.PackDir, "wings"), relFile);
@@ -1359,7 +1452,13 @@ namespace QuietDeskPet
                     var wBmp = LoadWingImage(pack, ws.File, "emb_wing_" + ws.Id + ".png");
                     if (wBmp == null) continue;
 
-                    var rot = new RotateTransform(0.0, ws.PivotX - ws.X, ws.PivotY - ws.Y);
+                    double localPx = ws.PivotX - ws.X;
+                    double localPy = ws.PivotY - ws.Y;
+                    var scl = new ScaleTransform(1.0, 1.0, localPx, localPy);
+                    var rot = new RotateTransform(0.0, localPx, localPy);
+                    var tgPart = new TransformGroup();
+                    tgPart.Children.Add(scl);
+                    tgPart.Children.Add(rot);
                     var img = new System.Windows.Controls.Image
                     {
                         Source = wBmp,
@@ -1367,13 +1466,20 @@ namespace QuietDeskPet
                         Height = ws.H > 0 ? ws.H : wBmp.PixelHeight,
                         Stretch = Stretch.Fill,
                         IsHitTestVisible = false,
-                        RenderTransform = rot
+                        RenderTransform = tgPart
                     };
                     RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                     Canvas.SetLeft(img, ws.X);
                     Canvas.SetTop(img, ws.Y);
                     _wingCanvas.Children.Add(img);
-                    _activeWings.Add(new ActiveWingVisual { Spec = ws, Rotate = rot });
+                    _activeWings.Add(new ActiveWingVisual
+                    {
+                        Spec = ws,
+                        Rotate = rot,
+                        Scale = scl,
+                        SpinPhaseDeg = ws.Phase * 57.2958,
+                        LastTickMs = NowMs()
+                    });
                 }
             }
 
@@ -1418,30 +1524,53 @@ namespace QuietDeskPet
 
             long now = NowMs();
             double burstElapsed = now - _wingBurstStartMs;
+            bool inBurst = (burstElapsed >= 0 && burstElapsed < _wingBurstDurationMs && _wingBurstDurationMs > 1.0);
+            double u = inBurst ? (burstElapsed / _wingBurstDurationMs) : 1.0;
 
-            // Calm and still at rest; elastic feather shiver/flutter when clicked or interacted!
-            if (burstElapsed < 0 || burstElapsed >= _wingBurstDurationMs || _wingBurstDurationMs <= 1.0)
-            {
-                for (int i = 0; i < _activeWings.Count; i++)
-                {
-                    if (Math.Abs(_activeWings[i].Rotate.Angle) > 0.01)
-                    {
-                        _activeWings[i].Rotate.Angle = 0.0;
-                    }
-                }
-                return;
-            }
-
-            double u = burstElapsed / _wingBurstDurationMs;
-            double env = Math.Exp(-3.8 * u);
             for (int i = 0; i < _activeWings.Count; i++)
             {
                 var aw = _activeWings[i];
-                // Crisp tactile feather shiver/quiver with slight ripple across upper/mid/lower wings
-                double shiver = _wingBurstAmp * env * Math.Sin(u * Math.PI * 6.5 + aw.Spec.Phase * 0.75);
-                if (shiver > 11.0) shiver = 11.0;
-                if (shiver < -9.5) shiver = -9.5;
-                aw.Rotate.Angle = -aw.Spec.Side * shiver * aw.Spec.Amp;
+                string mode = (aw.Spec != null && !string.IsNullOrWhiteSpace(aw.Spec.AnimMode))
+                    ? aw.Spec.AnimMode.Trim().ToLowerInvariant()
+                    : "shiver";
+
+                if (mode == "spin3d" || mode == "spin2d")
+                {
+                    double dt = Math.Max(0.0, Math.Min(0.1, (now - aw.LastTickMs) / 1000.0));
+                    aw.LastTickMs = now;
+                    double idleSpd = aw.Spec.IdleSpeedDegPerSec > 0 ? aw.Spec.IdleSpeedDegPerSec : 50.0;
+                    double burstSpd = aw.Spec.BurstSpeedDegPerSec > 0 ? aw.Spec.BurstSpeedDegPerSec : 480.0;
+                    double curSpd = idleSpd + (inBurst ? burstSpd * Math.Exp(-2.2 * u) : 0.0);
+                    aw.SpinPhaseDeg = (aw.SpinPhaseDeg + curSpd * dt) % 360.0;
+                    if (mode == "spin2d")
+                    {
+                        aw.Rotate.Angle = aw.SpinPhaseDeg * aw.Spec.Side;
+                        if (aw.Scale != null) aw.Scale.ScaleY = 1.0;
+                    }
+                    else
+                    {
+                        // 3D shaft-axis wind-up key foreshortening turn (smooth continuous perspective turn)
+                        double rad = aw.SpinPhaseDeg * Math.PI / 180.0;
+                        double sy = 0.16 + 0.84 * Math.Abs(Math.Cos(rad));
+                        if (aw.Scale != null) aw.Scale.ScaleY = sy;
+                        aw.Rotate.Angle = Math.Sin(rad) * 3.8 * aw.Spec.Side;
+                    }
+                }
+                else
+                {
+                    // Calm and still at rest; elastic feather shiver/flutter when clicked or interacted!
+                    if (!inBurst)
+                    {
+                        if (Math.Abs(aw.Rotate.Angle) > 0.01) aw.Rotate.Angle = 0.0;
+                        if (aw.Scale != null && Math.Abs(aw.Scale.ScaleY - 1.0) > 0.01) aw.Scale.ScaleY = 1.0;
+                        continue;
+                    }
+                    double env = Math.Exp(-3.8 * u);
+                    double shiver = _wingBurstAmp * env * Math.Sin(u * Math.PI * 6.5 + aw.Spec.Phase * 0.75);
+                    if (shiver > 11.0) shiver = 11.0;
+                    if (shiver < -9.5) shiver = -9.5;
+                    aw.Rotate.Angle = -aw.Spec.Side * shiver * aw.Spec.Amp;
+                }
             }
         }
 
@@ -1569,23 +1698,100 @@ namespace QuietDeskPet
 
         private void UpdateIdleBreath()
         {
-            if (_state.HiddenToTray || !IsVisible || _isDragging || _isCurrentlyPeeking || _state.ReducedMotion)
+            if (!IsLoaded || _isClosingForExit || _state.HiddenToTray || !IsVisible || _isDragging || _state.ReducedMotion)
             {
                 if (NowMs() >= _transitionEndMs)
                 {
                     _spriteScale.ScaleX = 1.0;
                     _spriteScale.ScaleY = 1.0;
+                    _spriteTranslate.X = 0.0;
                     _spriteTranslate.Y = 0.0;
+                    if (!_isDragging) _spriteTilt.Angle = 0.0;
                 }
                 return;
             }
             long now = NowMs();
             if (now < _transitionEndMs) return;
-            double phase = (now % 4400) / 4400.0 * Math.PI * 2.0;
-            double wave = Math.Sin(phase);
-            _spriteScale.ScaleX = 1.0 - 0.004 * wave;
-            _spriteScale.ScaleY = 1.0 + 0.008 * wave;
-            _spriteTranslate.Y = -0.8 * wave;
+
+            if (_isCurrentlyPeeking)
+            {
+                double pkPhase = (now % 4200) / 4200.0 * Math.PI * 2.0;
+                double pkWave = Math.Sin(pkPhase);
+                double dir = (_renderedState == "peek_left") ? 1.0 : -1.0;
+                _spriteScale.ScaleX = 1.0;
+                _spriteScale.ScaleY = 1.0 + 0.005 * pkWave;
+                _spriteTranslate.X = dir * 1.4 * pkWave;
+                _spriteTranslate.Y = -0.4 * pkWave;
+                _spriteTilt.Angle = 0.0;
+                return;
+            }
+
+            string st = _renderedState ?? "idle";
+            if (st == "bread" || st == "feast")
+            {
+                // Cute rhythmic happy munching bob
+                double ph = (now % 1450) / 1450.0 * Math.PI * 2.0;
+                double wv = Math.Sin(ph);
+                _spriteScale.ScaleX = 1.0 - 0.009 * wv;
+                _spriteScale.ScaleY = 1.0 + 0.014 * wv;
+                _spriteTranslate.X = 0.0;
+                _spriteTranslate.Y = -1.2 * wv;
+                _spriteTilt.Angle = 0.75 * Math.Sin(ph * 0.5);
+            }
+            else if (st == "sing")
+            {
+                // Gentle musical lullaby sway
+                double ph = (now % 3400) / 3400.0 * Math.PI * 2.0;
+                double wv = Math.Sin(ph);
+                _spriteScale.ScaleX = 1.0 - 0.004 * Math.Sin(ph * 2.0);
+                _spriteScale.ScaleY = 1.0 + 0.008 * Math.Sin(ph * 2.0);
+                _spriteTranslate.X = 0.0;
+                _spriteTranslate.Y = -1.0 * Math.Abs(wv);
+                _spriteTilt.Angle = 1.65 * wv;
+            }
+            else if (st == "moonlight")
+            {
+                // Ethereal celestial floating breath
+                double ph = (now % 3800) / 3800.0 * Math.PI * 2.0;
+                double wv = Math.Sin(ph);
+                _spriteScale.ScaleX = 1.0 + 0.005 * wv;
+                _spriteScale.ScaleY = 1.0 + 0.008 * wv;
+                _spriteTranslate.X = 0.0;
+                _spriteTranslate.Y = -2.6 * wv - 1.2;
+                _spriteTilt.Angle = 0.65 * Math.Cos(ph);
+            }
+            else if (st == "doze")
+            {
+                // Slow, deep peaceful sleeping breath with subtle drowsy lean
+                double ph = (now % 5600) / 5600.0 * Math.PI * 2.0;
+                double wv = Math.Sin(ph);
+                _spriteScale.ScaleX = 1.0 - 0.006 * wv;
+                _spriteScale.ScaleY = 1.0 + 0.012 * wv;
+                _spriteTranslate.X = 0.0;
+                _spriteTranslate.Y = -0.7 * wv + 0.8;
+                _spriteTilt.Angle = -1.15 + 0.45 * wv;
+            }
+            else if (st == "pray" || st == "companion" || st == "poke")
+            {
+                // Subtle shy fidget sway
+                double ph = (now % 2900) / 2900.0 * Math.PI * 2.0;
+                double wv = Math.Sin(ph);
+                _spriteScale.ScaleX = 1.0 - 0.004 * wv;
+                _spriteScale.ScaleY = 1.0 + 0.008 * wv;
+                _spriteTranslate.X = 0.0;
+                _spriteTranslate.Y = -0.8 * wv;
+                _spriteTilt.Angle = 0.95 * wv;
+            }
+            else
+            {
+                double phase = (now % 4400) / 4400.0 * Math.PI * 2.0;
+                double wave = Math.Sin(phase);
+                _spriteScale.ScaleX = 1.0 - 0.004 * wave;
+                _spriteScale.ScaleY = 1.0 + 0.008 * wave;
+                _spriteTranslate.X = 0.0;
+                _spriteTranslate.Y = -0.8 * wave;
+                _spriteTilt.Angle = 0.0;
+            }
         }
 
         private string ResolveVisualFrameKey(string active)
@@ -1642,6 +1848,49 @@ namespace QuietDeskPet
                 }
             }
 
+            // Mutual plushie-hugging sync: when one girl hugs the other's plushie, the partner automatically hugs hers too!
+            string myPlushState = GetPlushieHugStateForPack(_activePack != null ? _activePack.Id : "");
+            if (!string.IsNullOrEmpty(myPlushState) &&
+                string.Equals(active, myPlushState, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(prev, myPlushState, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(prev, "reading_unveiled", StringComparison.OrdinalIgnoreCase) &&
+                !enteringPeek && !_isDragging)
+            {
+                if (_suppressNextPlushieSync)
+                {
+                    _suppressNextPlushieSync = false;
+                }
+                else
+                {
+                    var partner = GetPartnerWindow();
+                    if (partner != null && partner.IsVisible && !partner._state.HiddenToTray)
+                    {
+                        bool pinTogether = string.Equals(_timeline.Pin, active, StringComparison.OrdinalIgnoreCase);
+                        partner.SyncPlushieHugFromPartner(pinTogether);
+                    }
+                }
+            }
+
+            // Dual-Halo Sync Easter Egg: double-clicking / pinning Moonlight Goddess or Clockwork Aureole blooms partner's halo too!
+            if (string.Equals(active, "moonlight", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(prev, "moonlight", StringComparison.OrdinalIgnoreCase) &&
+                !enteringPeek && !_isDragging)
+            {
+                if (_suppressNextMoonlightSync)
+                {
+                    _suppressNextMoonlightSync = false;
+                }
+                else
+                {
+                    var partner = GetPartnerWindow();
+                    if (partner != null && partner.IsVisible && !partner._state.HiddenToTray)
+                    {
+                        bool pinTogether = string.Equals(_timeline.Pin, "moonlight", StringComparison.OrdinalIgnoreCase);
+                        partner.SyncMoonlightFromPartner(pinTogether);
+                    }
+                }
+            }
+
             // Gentle optional whisper when she spontaneously pulls out Dalieba or tea while idling!
             if (_timeline.LastSpontaneousStartMs > 0 &&
                 _timeline.LastSpontaneousStartMs != _lastHandledSpontaneousMs &&
@@ -1660,6 +1909,8 @@ namespace QuietDeskPet
                 }
             }
 
+            try
+            {
             if (enteringPeek || leavingPeek)
             {
                 _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, null);
@@ -1667,42 +1918,167 @@ namespace QuietDeskPet
                 _spriteImage.BeginAnimation(UIElement.OpacityProperty, null);
                 _spriteImage.Opacity = 1.0;
                 ApplyViewportForState(active, true);
-            }
-            else if (!_state.ReducedMotion && !_isDragging && prevBmp != null && bmp != null && !isBlink && !string.IsNullOrEmpty(prev) && prevUsedWings == useWings)
-            {
-                // Smooth 135ms cross-fade + gentle squash-and-stretch settle anchored at seat!
-                _spritePrevImage.Source = prevBmp;
-                _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.88, 0.0, TimeSpan.FromMilliseconds(135))
-                {
-                    EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-                });
-                _spriteImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.32, 1.0, TimeSpan.FromMilliseconds(135))
-                {
-                    EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-                });
 
-                _transitionEndMs = NowMs() + 185;
-                _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.964, 1.0, TimeSpan.FromMilliseconds(175))
+                if (!_state.ReducedMotion && IsLoaded)
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                    FillBehavior = FillBehavior.Stop
-                });
-                _spriteScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.022, 1.0, TimeSpan.FromMilliseconds(175))
+                    _transitionEndMs = NowMs() + 260;
+                    if (enteringPeek)
+                    {
+                        double fromX = (active == "peek_left") ? -42.0 : 42.0;
+                        _spriteTranslate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0.0, TimeSpan.FromMilliseconds(240))
+                        {
+                            EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.28 },
+                            FillBehavior = FillBehavior.Stop
+                        });
+                        _spriteImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.25, 1.0, TimeSpan.FromMilliseconds(180)));
+                    }
+                    else
+                    {
+                        _spriteScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.90, 1.0, TimeSpan.FromMilliseconds(220))
+                        {
+                            EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.25 },
+                            FillBehavior = FillBehavior.Stop
+                        });
+                        _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.90, 1.0, TimeSpan.FromMilliseconds(220))
+                        {
+                            EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.25 },
+                            FillBehavior = FillBehavior.Stop
+                        });
+                        _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(8.0, 0.0, TimeSpan.FromMilliseconds(220))
+                        {
+                            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                            FillBehavior = FillBehavior.Stop
+                        });
+                    }
+                }
+            }
+            else if (!_state.ReducedMotion && IsLoaded && !_isDragging && prevBmp != null && bmp != null && !isBlink && !string.IsNullOrEmpty(prev))
+            {
+                // Per-action expressive transition choreography (smooth dissolve + tailored spring/tilt!)
+                bool isMoon = (active == "moonlight" || prev == "moonlight");
+                bool isCalm = (active == "doze" || active == "sing" || active == "reading");
+                bool isFlustered = (active == "pray" || active == "poke" || active == "drag");
+                bool isPlayful = (active == "curious" || active == "wave" || active == "smile");
+
+                int fadeMs = isCalm ? 290 : (isMoon ? 250 : (isFlustered ? 130 : 170));
+                int bodyMs = isCalm ? 290 : (isMoon ? 280 : (isFlustered ? 240 : 210));
+
+                if (prevUsedWings == useWings)
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                    FillBehavior = FillBehavior.Stop
-                });
-                _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(1.6, 0.0, TimeSpan.FromMilliseconds(175))
+                    _spritePrevImage.Source = prevBmp;
+                    _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.92, 0.0, TimeSpan.FromMilliseconds(fadeMs))
+                    {
+                        EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+                    });
+                    _spriteImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.28, 1.0, TimeSpan.FromMilliseconds(fadeMs))
+                    {
+                        EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+                    });
+                }
+                else
                 {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
-                    FillBehavior = FillBehavior.Stop
-                });
+                    _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, null);
+                    _spritePrevImage.Opacity = 0.0;
+                    _spriteImage.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0.42, 1.0, TimeSpan.FromMilliseconds(fadeMs))
+                    {
+                        EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+                    });
+                }
+
+                _transitionEndMs = NowMs() + bodyMs + 15;
+                if (isMoon)
+                {
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.94, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.30 },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.94, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.30 },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(5.0, 0.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                }
+                else if (isFlustered)
+                {
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.045, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.35 },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.965, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-5.5, 0.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteTilt.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(2.6, 0.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new ElasticEase { EasingMode = EasingMode.EaseOut, Oscillations = 2, Springiness = 4.5 },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                }
+                else if (isPlayful)
+                {
+                    double tiltStart = (active == "curious") ? -3.4 : 2.4;
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.968, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.25 },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteTilt.BeginAnimation(RotateTransform.AngleProperty, new DoubleAnimation(tiltStart, 0.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-2.2, 0.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                }
+                else
+                {
+                    double syFrom = isCalm ? 1.018 : 0.958;
+                    double sxFrom = isCalm ? 0.990 : 1.026;
+                    double tyFrom = isCalm ? -1.8 : 2.2;
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(syFrom, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(sxFrom, 1.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                    _spriteTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(tyFrom, 0.0, TimeSpan.FromMilliseconds(bodyMs))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        FillBehavior = FillBehavior.Stop
+                    });
+                }
             }
             else
             {
                 _spritePrevImage.BeginAnimation(UIElement.OpacityProperty, null);
                 _spritePrevImage.Opacity = 0.0;
                 _spriteImage.BeginAnimation(UIElement.OpacityProperty, null);
+                _spriteImage.Opacity = 1.0;
+            }
+            }
+            catch
+            {
+                _spritePrevImage.Opacity = 0.0;
                 _spriteImage.Opacity = 1.0;
             }
         }
@@ -1792,10 +2168,13 @@ namespace QuietDeskPet
             }
         }
 
+        private string _lastSpokenBubble = "";
+
         private void ShowQuietBubble(string explicitLine)
         {
             if (!_state.ShowClickBubble || _isCurrentlyPeeking) return;
             string line = explicitLine ?? PickNextQuietLine();
+            _lastSpokenBubble = line ?? "";
             if (string.IsNullOrWhiteSpace(line)) return;
             _bubbleText.Text = line;
             FadeBubble(1.0, 140);
@@ -1831,11 +2210,19 @@ namespace QuietDeskPet
             return lines[idx];
         }
 
+        private void SetupContextMenu()
+        {
+            if (_trayMenu == null)
+            {
+                _trayMenu = new WinForms.ContextMenuStrip();
+                _trayMenu.Opening += (s, e) => RebuildContextMenuItems(_trayMenu);
+            }
+        }
+
         private void SetupTrayIcon()
         {
+            SetupContextMenu();
             _trayDrawingIcon = CreateTrayIcon();
-            _trayMenu = new WinForms.ContextMenuStrip();
-            _trayMenu.Opening += (s, e) => RebuildContextMenuItems(_trayMenu);
 
             _trayIcon = new WinForms.NotifyIcon
             {
@@ -2056,9 +2443,42 @@ namespace QuietDeskPet
                 menu.Items.Add(audioMenu);
             }
 
-            // Character pack switcher
+            // Character pack switcher & Dual-Pet Tea Party Mode
             if (_packs.Count > 0)
             {
+                if (_isCompanionWindow)
+                {
+                    var itemCloseCompanion = new WinForms.ToolStripMenuItem("☕ 结束双人茶会（收起" + (_activePack != null ? _activePack.Name : "同伴") + "）");
+                    itemCloseCompanion.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (_primaryOwner != null) _primaryOwner.CloseTeaPartyPartner(true);
+                    }));
+                    menu.Items.Add(itemCloseCompanion);
+                }
+                else if (_packs.Count >= 2)
+                {
+                    if (_companionWindow != null)
+                    {
+                        string pName = (_companionWindow._activePack != null) ? _companionWindow._activePack.Name : "同伴";
+                        var itemStopTea = new WinForms.ToolStripMenuItem("☕ 结束双人茶会（收起 " + pName + "）");
+                        itemStopTea.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() => CloseTeaPartyPartner(true)));
+                        menu.Items.Add(itemStopTea);
+                    }
+                    else
+                    {
+                        var teaPartnerMenu = new WinForms.ToolStripMenuItem("☕ 开启双人茶会（同屏请出）");
+                        foreach (var p in _packs)
+                        {
+                            if (_activePack != null && p.Id == _activePack.Id) continue;
+                            CharacterConfig partnerPack = p;
+                            var subP = new WinForms.ToolStripMenuItem("请出 " + partnerPack.Name + (string.IsNullOrWhiteSpace(partnerPack.Subtitle) ? "" : (" · " + partnerPack.Subtitle)));
+                            subP.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() => OpenTeaPartyPartner(partnerPack.Id, true)));
+                            teaPartnerMenu.DropDownItems.Add(subP);
+                        }
+                        if (teaPartnerMenu.DropDownItems.Count > 0) menu.Items.Add(teaPartnerMenu);
+                    }
+                }
+
                 var charMenu = new WinForms.ToolStripMenuItem("切换角色（characters/）");
                 foreach (var p in _packs)
                 {
@@ -2070,6 +2490,12 @@ namespace QuietDeskPet
                     sub.Click += (s, e) => Dispatcher.BeginInvoke(new Action(() =>
                     {
                         if (_state.HiddenToTray) ShowFromTray();
+                        if (!_isCompanionWindow && _companionWindow != null &&
+                            _companionWindow._activePack != null &&
+                            string.Equals(_companionWindow._activePack.Id, pack.Id, StringComparison.OrdinalIgnoreCase))
+                        {
+                            CloseTeaPartyPartner(true);
+                        }
                         LoadCharacterPack(pack, true);
                     }));
                     charMenu.DropDownItems.Add(sub);
@@ -2472,11 +2898,14 @@ namespace QuietDeskPet
             if (_hwndSource != null)
             {
                 _hwndSource.AddHook(WndProc);
-                _hotkeyRegistered = NativeMethods.RegisterHotKey(
-                    hwnd,
-                    NativeMethods.HOTKEY_ID_TOGGLE,
-                    NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
-                    (uint)WinForms.Keys.H);
+                if (!_isCompanionWindow)
+                {
+                    _hotkeyRegistered = NativeMethods.RegisterHotKey(
+                        hwnd,
+                        NativeMethods.HOTKEY_ID_TOGGLE,
+                        NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT,
+                        (uint)WinForms.Keys.H);
+                }
             }
         }
 
@@ -2496,6 +2925,13 @@ namespace QuietDeskPet
 
             if (_state.HiddenToTray) Hide();
             else RenderIfChanged();
+
+            // Auto-restore saved Tea Party partner on primary window startup
+            if (!_isCompanionWindow && !string.IsNullOrWhiteSpace(_state.TeaPartyPartnerId))
+            {
+                string pid = _state.TeaPartyPartnerId;
+                Dispatcher.BeginInvoke(new Action(() => OpenTeaPartyPartner(pid, false)));
+            }
         }
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -2706,22 +3142,27 @@ namespace QuietDeskPet
                 else if (afterTap == "reading")
                 {
                     ShowReadingLine();
+                    NotifyPartnerEvent("reading");
                 }
                 else if (afterTap == "tea")
                 {
                     ShowTeaLine();
+                    NotifyPartnerEvent("tea");
                 }
                 else if (afterTap == "moonlight")
                 {
                     ShowActivityBubbleIfAny("moonlight");
+                    NotifyPartnerEvent("praise");
                 }
                 else if (afterTap == "bread")
                 {
                     ShowActivityBubbleIfAny("idle_bread");
+                    NotifyPartnerEvent("tea");
                 }
                 else if (afterTap != "sip")
                 {
                     ShowQuietBubble(null);
+                    NotifyPartnerEvent("tap");
                 }
             }
             e.Handled = true;
@@ -2820,6 +3261,7 @@ namespace QuietDeskPet
             ClampHorizontal();
             _state.Left = Left;
             SaveUserState();
+            CheckProximitySnuggleAfterDrop();
         }
 
         private void AnimateWindowTop(double targetTop)
@@ -2840,8 +3282,9 @@ namespace QuietDeskPet
 
         private void OnSpriteMouseRightButtonUp(object sender, MouseButtonEventArgs e)
         {
+            SetupContextMenu();
             var pos = WinForms.Cursor.Position;
-            _trayMenu.Show(pos);
+            if (_trayMenu != null) _trayMenu.Show(pos);
             e.Handled = true;
         }
 
@@ -3032,6 +3475,10 @@ namespace QuietDeskPet
             Topmost = _state.Topmost;
             Activate();
             SaveUserState();
+            if (!_isCompanionWindow && _companionWindow != null)
+            {
+                _companionWindow.ShowFromTray();
+            }
         }
 
         private void HideToTray(bool showBalloonHint)
@@ -3041,6 +3488,10 @@ namespace QuietDeskPet
             HideQuietBubbleImmediate();
             Hide();
             SaveUserState();
+            if (!_isCompanionWindow && _companionWindow != null)
+            {
+                _companionWindow.HideToTray(false);
+            }
 
             if (showBalloonHint && _trayIcon != null)
             {
@@ -3049,6 +3500,361 @@ namespace QuietDeskPet
                 _trayIcon.BalloonTipText = "按 Ctrl+Alt+H 或点击右下角托盘图标即可找回。";
                 _trayIcon.ShowBalloonTip(2000);
             }
+        }
+
+        private PetWindow GetPartnerWindow()
+        {
+            return _isCompanionWindow ? _primaryOwner : _companionWindow;
+        }
+
+        private void OpenTeaPartyPartner(string partnerId, bool saveState)
+        {
+            if (_isCompanionWindow || string.IsNullOrWhiteSpace(partnerId)) return;
+            DiscoverCharacterPacks();
+            CharacterConfig found = null;
+            foreach (var p in _packs)
+            {
+                if (string.Equals(p.Id, partnerId, StringComparison.OrdinalIgnoreCase))
+                {
+                    found = p;
+                    break;
+                }
+            }
+            if (found == null) return;
+            if (_activePack != null && string.Equals(_activePack.Id, found.Id, StringComparison.OrdinalIgnoreCase)) return;
+
+            CloseTeaPartyPartner(false);
+            try
+            {
+                var partner = new PetWindow(_appDir, found.Id, this);
+                partner._state.SpriteHeight = _state.SpriteHeight;
+                partner._state.Opacity = _state.Opacity;
+                partner._state.Topmost = _state.Topmost;
+                partner.ApplyViewportForState("idle", false);
+
+                // Place Sandrone/partner face-to-face neatly beside primary pet on the same taskbar!
+                Rect wa = GetCurrentMonitorWorkAreaDip();
+                double seatTop = partner.GetTaskbarSeatTop();
+                double gap = Math.Max(12.0, _spriteWidth * 0.14);
+                double rightCandidate = Left + _spriteWidth + gap;
+                double leftCandidate = Left - partner._spriteWidth - gap;
+                if (rightCandidate + partner._spriteWidth <= wa.Right - 8)
+                {
+                    partner._state.Left = rightCandidate;
+                }
+                else
+                {
+                    partner._state.Left = Math.Max(wa.Left + 8, leftCandidate);
+                }
+                partner._state.Top = seatTop;
+                partner.Left = partner._state.Left;
+                partner.Top = partner._state.Top;
+
+                _companionWindow = partner;
+                if (saveState)
+                {
+                    _state.TeaPartyPartnerId = found.Id;
+                    SaveUserState();
+                }
+
+                if (!_state.HiddenToTray)
+                {
+                    partner.Show();
+                    partner.TriggerWingBurst(12.0, 2000.0);
+                    string greet = !string.IsNullOrWhiteSpace(found.WakeLine) ? found.WakeLine : (found.Name + "来陪你开茶会啦。");
+                    partner.ShowQuietBubble(greet);
+                }
+            }
+            catch { }
+        }
+
+        public void CloseTeaPartyPartner(bool saveState)
+        {
+            if (_companionWindow != null)
+            {
+                var c = _companionWindow;
+                _companionWindow = null;
+                try
+                {
+                    c._isClosingForExit = true;
+                    c.Close();
+                }
+                catch { }
+            }
+            if (saveState)
+            {
+                _state.TeaPartyPartnerId = "";
+                SaveUserState();
+            }
+        }
+
+        private static string GetPlushieHugStateForPack(string packId)
+        {
+            if (string.Equals(packId, "columbina", StringComparison.OrdinalIgnoreCase)) return "reading";
+            if (string.Equals(packId, "sandrone", StringComparison.OrdinalIgnoreCase)) return "companion";
+            return null;
+        }
+
+        private void SyncMoonlightFromPartner(bool pinMode)
+        {
+            try
+            {
+                if (!HasFrame("moonlight")) return;
+                if (_partnerReactTimer != null) _partnerReactTimer.Stop();
+                _partnerReactTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(520) };
+                _partnerReactTimer.Tick += (s, e) =>
+                {
+                    _partnerReactTimer.Stop();
+                    if (_isClosingForExit || !IsVisible || _state.HiddenToTray || _isCurrentlyPeeking) return;
+
+                    StopMusic();
+                    _suppressNextMoonlightSync = true;
+                    if (pinMode) _timeline.HandleEvent("pin", NowMs(), "moonlight");
+                    else _timeline.PlayFor("moonlight", 3600, NowMs());
+                    TriggerWingBurst(14.0, 2200.0);
+                    RenderIfChanged();
+
+                    string line = PickActivityLine("partner_moonlight");
+                    if (string.IsNullOrEmpty(line)) line = PickActivityLine("moonlight");
+                    if (!string.IsNullOrEmpty(line)) ShowQuietBubble(line);
+                };
+                _partnerReactTimer.Start();
+            }
+            catch { }
+        }
+
+        private void CheckProximitySnuggleAfterDrop()
+        {
+            try
+            {
+                var partner = GetPartnerWindow();
+                if (partner == null || !partner.IsVisible || partner._state.HiddenToTray || _isCurrentlyPeeking || partner._isCurrentlyPeeking) return;
+
+                long now = NowMs();
+                if (now - _lastProximitySnuggleMs < 6000 || now - partner._lastProximitySnuggleMs < 6000) return;
+
+                double myCx = Left + _spriteOffsetX + _spriteWidth * 0.5;
+                double pCx = partner.Left + partner._spriteOffsetX + partner._spriteWidth * 0.5;
+                double mySeatY = Top + BubbleHeadroom + _spriteHeight * SeatYRatio();
+                double pSeatY = partner.Top + BubbleHeadroom + partner._spriteHeight * partner.SeatYRatio();
+
+                double dx = Math.Abs(myCx - pCx);
+                double dy = Math.Abs(mySeatY - pSeatY);
+                double closeThresholdX = (_spriteWidth + partner._spriteWidth) * 0.54;
+                double closeThresholdY = Math.Max(_spriteHeight, partner._spriteHeight) * 0.45;
+
+                if (dx <= closeThresholdX && dy <= closeThresholdY)
+                {
+                    _lastProximitySnuggleMs = now;
+                    partner._lastProximitySnuggleMs = now;
+
+                    bool partnerIsSandrone = partner._activePack != null && string.Equals(partner._activePack.Id, "sandrone", StringComparison.OrdinalIgnoreCase);
+                    bool selfIsSandrone = _activePack != null && string.Equals(_activePack.Id, "sandrone", StringComparison.OrdinalIgnoreCase);
+
+                    if (selfIsSandrone)
+                    {
+                        TriggerWingBurst(15.0, 2600.0);
+                        if (HasFrame("pray")) { _timeline.PlayFor("pray", 3400, now); RenderIfChanged(); }
+                        ShowActivityBubbleIfAny("partner_close");
+                        partner.ScheduleCloseReply();
+                    }
+                    else if (partnerIsSandrone)
+                    {
+                        TriggerWingBurst(10.0, 560.0);
+                        if (HasFrame("smile")) { _timeline.PlayFor("smile", 3000, now); RenderIfChanged(); }
+                        ShowActivityBubbleIfAny("partner_close");
+                        partner.ScheduleCloseReply();
+                    }
+                    else
+                    {
+                        TriggerWingBurst(10.0, 560.0);
+                        partner.ScheduleCloseReply();
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void ScheduleCloseReply()
+        {
+            try
+            {
+                if (_partnerReactTimer != null) _partnerReactTimer.Stop();
+                _partnerReactTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(580) };
+                _partnerReactTimer.Tick += (s, e) =>
+                {
+                    _partnerReactTimer.Stop();
+                    if (_isClosingForExit || !IsVisible || _state.HiddenToTray || _isCurrentlyPeeking) return;
+
+                    bool isSandrone = _activePack != null && string.Equals(_activePack.Id, "sandrone", StringComparison.OrdinalIgnoreCase);
+                    TriggerWingBurst(isSandrone ? 15.0 : 10.5, isSandrone ? 2600.0 : 580.0);
+                    string f = isSandrone ? (HasFrame("pray") ? "pray" : "poke") : (HasFrame("smile") ? "smile" : null);
+                    if (!string.IsNullOrEmpty(f) && HasFrame(f))
+                    {
+                        _timeline.PlayFor(f, 3400, NowMs());
+                        RenderIfChanged();
+                    }
+                    string line = PickActivityLine("partner_close");
+                    if (string.IsNullOrEmpty(line)) line = PickActivityLine("partner_praise");
+                    if (!string.IsNullOrEmpty(line)) ShowQuietBubble(line);
+                };
+                _partnerReactTimer.Start();
+            }
+            catch { }
+        }
+
+        private void SyncPlushieHugFromPartner(bool pinMode)
+        {
+            try
+            {
+                string targetState = GetPlushieHugStateForPack(_activePack != null ? _activePack.Id : "");
+                if (string.IsNullOrEmpty(targetState) || !HasFrame(targetState)) return;
+
+                if (_partnerReactTimer != null) _partnerReactTimer.Stop();
+                _partnerReactTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
+                _partnerReactTimer.Tick += (s, e) =>
+                {
+                    _partnerReactTimer.Stop();
+                    if (_isClosingForExit || !IsVisible || _state.HiddenToTray || _isCurrentlyPeeking) return;
+
+                    StopMusic();
+                    _suppressNextPlushieSync = true;
+                    if (pinMode)
+                    {
+                        _timeline.HandleEvent("pin", NowMs(), targetState);
+                    }
+                    else
+                    {
+                        _timeline.PlayFor(targetState, 9000, NowMs());
+                    }
+                    TriggerWingBurst(13.5, 2200.0);
+                    RenderIfChanged();
+
+                    if (string.Equals(targetState, "reading", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ShowReadingLine();
+                    }
+                    else
+                    {
+                        string line = PickActivityLine("partner_doll");
+                        if (string.IsNullOrEmpty(line)) line = PickActivityLine("partner_praise");
+                        ShowQuietBubble(line);
+                    }
+                };
+                _partnerReactTimer.Start();
+            }
+            catch { }
+        }
+
+        private void NotifyPartnerEvent(string eventKind)
+        {
+            var partner = GetPartnerWindow();
+            if (partner == null || !partner.IsVisible || partner._state.HiddenToTray) return;
+            if (eventKind == "tap" && _rng.NextDouble() > 0.55) return;
+
+            partner.SchedulePartnerReaction(eventKind, _activePack != null ? _activePack.Id : "", _lastSpokenBubble ?? "");
+        }
+
+        private void SchedulePartnerReaction(string eventKind, string fromCharId, string triggerLine)
+        {
+            try
+            {
+                if (_partnerReactTimer != null) _partnerReactTimer.Stop();
+                int delay = (eventKind == "sing") ? 1200 : 950;
+                _partnerReactTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(delay) };
+                _partnerReactTimer.Tick += (s, e) =>
+                {
+                    _partnerReactTimer.Stop();
+                    if (_isClosingForExit || !IsVisible || _state.HiddenToTray || _isCurrentlyPeeking) return;
+
+                    // Hyper-spin clockwork key or flutter wings in reaction!
+                    TriggerWingBurst(13.5, 2400.0);
+                    string lineKey = null;
+                    string preferFrame = null;
+                    string tl = triggerLine ?? "";
+
+                    string myPlush = GetPlushieHugStateForPack(_activePack != null ? _activePack.Id : "");
+                    if (eventKind == "reading")
+                    {
+                        // Columbina is hugging Sandrone plushie -> keep Sandrone hugging Columbina plushie too!
+                        lineKey = (tl.Contains("发条") || tl.Contains("喜欢")) && HasActivityKey("partner_clockwork")
+                            ? "partner_clockwork"
+                            : "partner_doll";
+                        preferFrame = (!string.IsNullOrEmpty(myPlush) && HasFrame(myPlush))
+                            ? myPlush
+                            : (HasFrame("pray") ? "pray" : null);
+                    }
+                    else if (tl.Contains("阿蕾奇诺") && HasActivityKey("partner_arlecchino"))
+                    {
+                        lineKey = "partner_arlecchino";
+                        preferFrame = HasFrame("tea") ? "tea" : (HasFrame("smile") ? "smile" : null);
+                    }
+                    else if ((tl.Contains("发条") || tl.Contains("喜欢")) && HasActivityKey("partner_clockwork"))
+                    {
+                        lineKey = "partner_clockwork";
+                        preferFrame = HasFrame("pray") ? "pray" : (HasFrame("poke") ? "poke" : null);
+                    }
+                    else if ((tl.Contains("茶会") || tl.Contains("喝茶") || tl.Contains("红茶")) && HasActivityKey("partner_tea"))
+                    {
+                        lineKey = "partner_tea";
+                        preferFrame = HasFrame("tea") ? "tea" : null;
+                    }
+                    else if (eventKind == "tea")
+                    {
+                        lineKey = "partner_tea";
+                        preferFrame = HasFrame("tea") ? "tea" : null;
+                    }
+                    else if (eventKind == "sing")
+                    {
+                        lineKey = "partner_sing";
+                        preferFrame = HasFrame("sing") ? "sing" : (HasFrame("tea") ? "tea" : null);
+                    }
+                    else if (eventKind == "praise")
+                    {
+                        lineKey = "partner_praise";
+                        preferFrame = HasFrame("pray") ? "pray" : null;
+                    }
+                    else
+                    {
+                        lineKey = HasActivityKey("partner_praise") ? "partner_praise" : "tea";
+                        preferFrame = HasFrame("smile") ? "smile" : null;
+                    }
+
+                    if (!string.IsNullOrEmpty(preferFrame))
+                    {
+                        if (!string.IsNullOrEmpty(myPlush) && string.Equals(preferFrame, myPlush, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _suppressNextPlushieSync = true;
+                            if (string.Equals(_timeline.Pin, myPlush, StringComparison.OrdinalIgnoreCase))
+                                _timeline.HandleEvent("pin", NowMs(), myPlush);
+                            else
+                                _timeline.PlayFor(myPlush, 9000, NowMs());
+                        }
+                        else
+                        {
+                            _timeline.PlayIfAvailable(new[] { preferFrame }, NowMs());
+                        }
+                        RenderIfChanged();
+                    }
+
+                    string reply = !string.IsNullOrEmpty(lineKey) ? PickActivityLine(lineKey) : null;
+                    if (string.IsNullOrEmpty(reply)) reply = PickActivityLine("partner_praise");
+                    if (string.IsNullOrEmpty(reply)) reply = PickActivityLine("tea");
+                    if (string.IsNullOrEmpty(reply)) reply = PickNextQuietLine();
+                    ShowQuietBubble(reply);
+                };
+                _partnerReactTimer.Start();
+            }
+            catch { }
+        }
+
+        private bool HasActivityKey(string key)
+        {
+            return _activePack != null &&
+                   _activePack.ActivityLines != null &&
+                   _activePack.ActivityLines.ContainsKey(key) &&
+                   _activePack.ActivityLines[key] != null &&
+                   _activePack.ActivityLines[key].Length > 0;
         }
 
         private static double ClampVolume(double value)
@@ -3063,7 +3869,12 @@ namespace QuietDeskPet
             try
             {
                 var asm = Assembly.GetExecutingAssembly();
-                using (var s = asm.GetManifestResourceStream("emb_audio_sing.mp3"))
+                Stream s = !string.IsNullOrWhiteSpace(packId)
+                    ? asm.GetManifestResourceStream(EmbRes(packId, "audio_sing.mp3"))
+                    : null;
+                if (s == null && string.Equals(packId, "columbina", StringComparison.OrdinalIgnoreCase))
+                    s = asm.GetManifestResourceStream("emb_audio_sing.mp3");
+                using (s)
                 {
                     if (s == null) return null;
                     string tempDir = Path.Combine(Path.GetTempPath(), "QuietDeskPet");
@@ -3158,6 +3969,7 @@ namespace QuietDeskPet
                 {
                     ShowQuietBubble("♪ 正在轻唱《" + GetSingAudioTitle() + "》…（再点一下可停）");
                 }
+                NotifyPartnerEvent("sing");
             }
             catch
             {
@@ -3597,6 +4409,12 @@ namespace QuietDeskPet
 
         private void ExitApplication()
         {
+            if (_isCompanionWindow && _primaryOwner != null)
+            {
+                _primaryOwner.ExitApplication();
+                return;
+            }
+            CloseTeaPartyPartner(false);
             _isClosingForExit = true;
             if (!_isCurrentlyPeeking)
             {
@@ -3620,6 +4438,7 @@ namespace QuietDeskPet
             _tickTimer.Stop();
             _bubbleTimer.Stop();
             if (_activityTimer != null) _activityTimer.Stop();
+            if (_partnerReactTimer != null) _partnerReactTimer.Stop();
 
             if (_hotkeyRegistered && _hwndSource != null)
             {
@@ -3631,6 +4450,11 @@ namespace QuietDeskPet
                 _trayIcon.Visible = false;
                 _trayIcon.Dispose();
                 _trayIcon = null;
+            }
+            if (_trayMenu != null)
+            {
+                _trayMenu.Dispose();
+                _trayMenu = null;
             }
             if (_trayDrawingIcon != null)
             {
@@ -3677,6 +4501,16 @@ namespace QuietDeskPet
                 using (var wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeEventName))
                 {
                     var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                    app.DispatcherUnhandledException += (s, exArgs) =>
+                    {
+                        try
+                        {
+                            string logPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "deskpet_crash.log");
+                            File.AppendAllText(logPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] " + exArgs.Exception + "\r\n\r\n");
+                        }
+                        catch { }
+                        exArgs.Handled = true;
+                    };
                     string appDir = AppDomain.CurrentDomain.BaseDirectory;
                     var win = new PetWindow(appDir);
                     app.MainWindow = win;
@@ -3717,7 +4551,7 @@ namespace QuietDeskPet
                 {
                     var embSprites = new Dictionary<string, BitmapSource>();
                     var embMasks = new Dictionary<string, AlphaMask>();
-                    PetWindow.LoadEmbeddedSprites(embSprites, embMasks);
+                    PetWindow.LoadEmbeddedSprites(embSprites, embMasks, p.Id);
                     foreach (var kv in embSprites)
                     {
                         lines.Add("EMB   | " + p.Id + "/" + kv.Key + " -> " + kv.Value.PixelWidth + "x" + kv.Value.PixelHeight);

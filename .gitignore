@@ -1,5 +1,6 @@
 DeskPet.exe
 pet_state.json
+pet_state_*.json
 selftest_report.txt
 _verify_*.exe
 *.log
